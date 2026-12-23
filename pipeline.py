@@ -305,7 +305,6 @@ class PipelineV4:
                     # --- Exit check: does this contradict an open position? ---
                     existing = self._open_positions.get(market.condition_id)
                     if existing and self._is_contradicting(existing, classification):
-                        self.stats["exits_triggered"] += 1
                         exit_signal = self._build_exit_signal(existing, classification, primary)
                         await self.signal_queue.put(exit_signal)
                         del self._open_positions[market.condition_id]
@@ -487,7 +486,6 @@ class PipelineV4:
         if pos.ticker in self._exiting or time.time() < self._exit_retry.get((pos.ticker, floor > 0), (0, 0))[0]:
             return
         self._exiting.add(pos.ticker)
-        self.stats["exits_triggered"] += 1
         price = bid or pos.entry_price
         self.signal_queue.put_nowait(Signal(
             market=Market(
@@ -691,20 +689,24 @@ class PipelineV4:
             finally:
                 if signal.is_exit:
                     self._exiting.discard(ticker)
-            self.stats["trades_executed"] += 1
-
             status = result["status"]
             if signal.is_exit:
                 kind = (ticker, signal.limit_price > 0)
                 if status in ("filled", "partial", "dry_run"):
                     self._exit_retry.pop(kind, None)
+                elif status == "low_bid":  # not a failure: keep looking for a fair price
+                    self._exit_retry[kind] = (time.time() + EXIT_RETRY_SECONDS, EXIT_RETRY_SECONDS)
                 else:
                     not_before, wait = self._exit_retry.get(kind, (0, EXIT_RETRY_SECONDS))
                     if time.time() - not_before > wait:
                         wait = EXIT_RETRY_SECONDS  # the last failure was a while ago
                     self._exit_retry[kind] = (time.time() + wait, min(wait * 2, EXIT_RETRY_MAX_SECONDS))
+            if result.get("repeated"):
+                continue
+            self.stats["trades_executed"] += 1
             side = result["side"]
             is_exit = signal.is_exit
+            self.stats["exits_triggered"] += is_exit
             src = signal.news_source or "—"
 
             if status == "filled":
@@ -715,6 +717,8 @@ class PipelineV4:
                 status_str = "[bold white on red] CANCELLED [/bold white on red]"
             elif status == "dry_run":
                 status_str = "[bold black on yellow] DRY RUN [/bold black on yellow]"
+            elif status == "low_bid":
+                status_str = "[bold black on yellow] WAITING [/bold black on yellow]"
             else:
                 status_str = f"[bold white on red] {status[:10].upper()} [/bold white on red]"
 

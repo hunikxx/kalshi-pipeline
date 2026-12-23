@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import sqlite3
 import time
 import uuid
@@ -24,6 +25,7 @@ ORDERS_PATH = "/portfolio/events/orders"
 ENTRY_SLIPPAGE_CENTS = 3  # pay up to the whale's price + 3¢ (the old +1/+2/+3¢ ladder's ceiling)
 MAX_ENTRY_CENTS = 96      # above this, fees and the odd wrong copy cost more than the upside
 EXIT_SLIPPAGE_CENTS = 3   # sell down to the best bid - 3¢
+MIN_EXIT_SHARE = 0.5      # ...but when a whale leaves, never below this share of the market price (bid-ask midpoint)
 UNKNOWN_CHECK_SECONDS = 60     # when to look up an order whose response was lost
 UNKNOWN_GIVE_UP_SECONDS = 180  # not listed by then: it never reached Kalshi
 
@@ -101,32 +103,57 @@ def _exit(signal: Signal) -> dict:
     pos = positions.get(ticker)
     if not pos or pos.side != signal.side:  # sold, or flipped by a later buy, while this exit was queued
         return _log_and_return(signal, status="no_position", order_id=None)
+
+    sell_yes = pos.side == "YES"
+    count = pos.count
+    if not config.DRY_RUN:
+        held = _position(ticker) * (1 if sell_yes else -1)  # Kalshi counts NO contracts as negative
+        count = min(pos.count, held)
+        if count <= 0:
+            if not pos.is_new:
+                positions.remove(ticker)
+            return _log_and_return(signal, status="no_position", order_id=None)
+
+    bid, ask = _best_prices(ticker, sell_yes)
+    limit = 100 * max(1, math.ceil(bid / 100) - EXIT_SLIPPAGE_CENTS)  # like bid, in hundredths of a cent
+    if signal.limit_price:  # take-profit: not below the target, which may have moved since this was queued
+        if not bid:
+            return _log_and_return(signal, status="no_bids", order_id=None)
+        limit = max(limit, round(pos.target * 10000))
+    else:
+        fair = (bid + ask) / 2
+        floor = fair * MIN_EXIT_SHARE
+        if bid < floor:
+            return _wait_for_bid(signal, bid, fair)
+        # Whole cents are on every price grid, and so is the best bid, where a whole cent would be too high
+        limit = min(bid, max(limit, 100 * math.ceil(floor / 100)))
+
     if config.DRY_RUN:
         positions.record_sale(ticker, pos.count)
         return _log_and_return(signal, status="dry_run", order_id=None)
 
-    sell_yes = pos.side == "YES"
-    held = _position(ticker) * (1 if sell_yes else -1)  # Kalshi counts NO contracts as negative
-    count = min(pos.count, held)
-    if count <= 0:
-        if not pos.is_new:
-            positions.remove(ticker)
-        return _log_and_return(signal, status="no_position", order_id=None)
-
-    bids = _orderbook(ticker).get("yes_dollars" if sell_yes else "no_dollars") or []
-    if not bids:
-        return _log_and_return(signal, status="no_bids", order_id=None)
-    best_bid = round(float(bids[-1][0]) * 100)  # levels are ascending; the best is last
-    limit = max(1, best_bid - EXIT_SLIPPAGE_CENTS)
-    if signal.limit_price:  # take-profit: not below the target, which may have moved since this was queued
-        limit = max(limit, round(pos.target * 100))
-
     return _send(signal, count, {
         "side": "ask" if sell_yes else "bid",
         "count": f"{count:.2f}",
-        "price": _dollars(limit if sell_yes else 100 - limit),
+        "price": _dollars((limit if sell_yes else 10000 - limit) / 100),
         "reduce_only": True,
     })
+
+
+def _best_prices(ticker: str, yes: bool) -> tuple[int, int]:
+    """Best bid and ask for a side, in hundredths of a cent. 0 if nobody is buying, 10000 if nobody is selling."""
+    book = _orderbook(ticker)
+    best = lambda side: round(float(book[side][-1][0]) * 10000) if book.get(side) else 0  # ascending; the best is last
+    ours, other = ("yes_dollars", "no_dollars") if yes else ("no_dollars", "yes_dollars")
+    return best(ours), 10000 - best(other)
+
+
+def _wait_for_bid(signal: Signal, bid: int, fair: float) -> dict:
+    """Keep a position rather than sell it for far less than it's worth. Only the start of a wait is logged."""
+    detail = f"best offer {bid / 100:g}¢, market price about {fair / 100:g}¢; waiting for a better one"
+    if logger.last_sale_status(signal.market.condition_id) == "low_bid":
+        return {**_result(signal, 0, "low_bid", None, None, detail), "repeated": True}
+    return _log_and_return(signal, status="low_bid", order_id=None, detail=detail)
 
 
 def _send(signal: Signal, count: float, fields: dict) -> dict:
@@ -304,12 +331,14 @@ def _headers(method: str, endpoint: str) -> dict:
     return headers
 
 
-def _dollars(cents: int) -> str:
-    return f"{cents / 100:.2f}"
+def _dollars(cents: float) -> str:
+    return f"{cents / 100:.2f}" if cents == int(cents) else f"{cents / 100:.4f}"
 
 
 def _log_and_return(signal: Signal, status: str, order_id: str | None, detail: str = "") -> dict:
     """Log trade to SQLite and return result dict."""
+    if config.DRY_RUN and status.startswith("error"):
+        status = f"dry_run_{status}"  # so the dashboard can tell it from a live order's error
     trade_id = logger.log_trade(**_trade_row(signal), order_id=order_id, status=status, detail=detail)
     return _result(signal, trade_id, status, order_id, None, detail)
 

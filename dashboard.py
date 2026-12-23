@@ -20,15 +20,19 @@ from rich import box
 
 import config
 import logger
+from executor import MIN_EXIT_SHARE
 from positions import TAKE_PROFIT_PCT
+
+
+EITHER_MODE = ("low_bid", "no_bids", "no_position", "skipped_exiting")  # logged in dry runs and live alike
 
 
 def _is_live_mode() -> bool:
     """Detect mode from recent trades in the database."""
-    trades = logger.get_recent_trades(limit=5)
+    trades = [t for t in logger.get_recent_trades(limit=50) if t["status"] not in EITHER_MODE][:5]
     if not trades:
         return not config.DRY_RUN
-    return any(t["status"] != "dry_run" for t in trades)
+    return any(not t["status"].startswith("dry_run") for t in trades)
 
 console = Console()
 
@@ -118,6 +122,7 @@ def render_status() -> Panel:
     table.add_row("Max Bet", f"${config.MAX_BET_USD:.0f} (${config.MAX_BET_SPORTS_USD:.0f} sports)")
     table.add_row("Daily Limit", f"${config.DAILY_LOSS_LIMIT_USD:.2f} of buys")
     table.add_row("Take Profit", f"+{TAKE_PROFIT_PCT:.0%} of cost")
+    table.add_row("Exit Floor", f"{MIN_EXIT_SHARE:.0%} of market price")
     table.add_row("", "")
     table.add_row("Poly Whales", f"[{WHALE}]{len(poly_alerts)}[/{WHALE}]")
     table.add_row("Kalshi Flow", f"[{POLY}]{len(kalshi_alerts)}[/{POLY}]")
@@ -151,7 +156,7 @@ def render_performance() -> Panel:
     filled = by_status.get("filled", 0)
     partial = by_status.get("partial", 0)
     placed = by_status.get("placed", 0)
-    errors = sum(v for k, v in by_status.items() if k.startswith("error"))
+    errors = sum(v for k, v in by_status.items() if "error" in k)
 
     # Separate by source
     poly_trades = [t for t in trades if (t.get("news_source") or "") == "polymarket"]
@@ -364,8 +369,10 @@ def render_trades() -> Panel:
                 status_str = f"[{WIN}]PARTIAL[/{WIN}]"
             elif status == "cancelled":
                 status_str = f"[{LOSS}]CANCEL[/{LOSS}]"
-            elif status.startswith("error"):
+            elif "error" in status:
                 status_str = f"[{LOSS}]ERROR[/{LOSS}]"
+            elif status == "low_bid":
+                status_str = f"[{WARN}]WAITING[/{WARN}]"
             elif status == "rejected_daily_limit":
                 status_str = f"[{LOSS}]LIMIT[/{LOSS}]"
             else:

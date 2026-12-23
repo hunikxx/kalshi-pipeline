@@ -188,6 +188,17 @@ def log_trade(
     return trade_id
 
 
+def last_sale_status(market_id: str) -> str | None:
+    """Status of the latest trade row in a market, not counting failed lookups and buys skipped during a sale."""
+    conn = _conn()
+    row = conn.execute(
+        """SELECT status FROM trades WHERE market_id = ? AND status NOT LIKE '%error%' AND status != 'skipped_exiting'
+           ORDER BY id DESC LIMIT 1""", (market_id,),
+    ).fetchone()
+    conn.close()
+    return row[0] if row else None
+
+
 def log_edgar_shadow(**row) -> None:
     conn = _conn()
     conn.execute(
@@ -322,7 +333,7 @@ def get_daily_pnl() -> float:
 def get_recent_trades(limit: int = 20) -> list[dict]:
     conn = _conn()
     rows = conn.execute(
-        "SELECT * FROM trades ORDER BY created_at DESC LIMIT ?", (limit,)
+        "SELECT * FROM trades ORDER BY id DESC LIMIT ?", (limit,)
     ).fetchall()
     conn.close()
     return [dict(r) for r in rows]

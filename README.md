@@ -230,6 +230,7 @@ Orders try at whale price +1¢. If not filled in 10s, bumps to +2¢, then +3¢. 
 ### 7. Exit Strategy
 - **Whale reversal**: the Polymarket wallet we copied flips to the opposite side → sell. A followed wallet's sale only counts once it has sold most of its position, and never opens a bet. Buying the other outcome counts as a sale too, unless it goes well past what the wallet held
 - **Whale left**: every 60s the bot checks that each copied wallet still holds at least half of the most it has held since we copied it (its shares minus those of the other outcome) → otherwise sell. Redeeming a decided market isn't selling
+- **Price floor**: when a whale reverses or leaves, the bot sells at the best bid (down to 3¢ below it), but never below half the market price, the midpoint between the best bid and ask. If the best bid is under that, it keeps the position and looks again every 30s, so a losing position can be held longer. Meanwhile it skips new copies on that side of the market, and still sells once the bid is fair, even if the whale has come back
 - **Price target**: best bid 69% above what we paid → sell. Contracts bought above about $0.59 can't reach it and are held to settlement
 - **Tracking**: positions are recorded when an order fills and saved in `trades.db`, so they survive restarts. A sale that doesn't fill is retried. Contracts you bought by hand are never sold
 - Exits always go through, even after the daily limit is used up
@@ -249,6 +250,7 @@ Orders try at whale price +1¢. If not filled in 10s, bumps to +2¢, then +3¢. 
 | `POLY_MATCH_PCT` | `45%` | Keyword match threshold for cross-platform |
 | `PRICE_FILTER` | `$0.05–$0.85` | Only trade contracts in this range |
 | `TAKE_PROFIT_PCT` | `69%` | Sell when the bid is this far above what was paid (`positions.py`) |
+| `MIN_EXIT_SHARE` | `50%` | When a whale leaves, never sell below this share of the market price (`executor.py`) |
 
 ---
 
