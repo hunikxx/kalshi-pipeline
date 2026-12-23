@@ -160,6 +160,20 @@ def log_trade(
     return trade_id
 
 
+def log_edgar_shadow(**row) -> None:
+    conn = _conn()
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS edgar_shadow (
+               id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL DEFAULT (datetime('now')),
+               company TEXT, form TEXT, accession TEXT, filing_date TEXT, report_date TEXT, accepted_at TEXT,
+               detect_latency_s REAL, ticker TEXT, side TEXT, offset_s INTEGER, best_ask REAL,
+               contracts REAL, cost REAL, profit_if_right REAL)"""
+    )
+    conn.execute(f"INSERT INTO edgar_shadow ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", list(row.values()))
+    conn.commit()
+    conn.close()
+
+
 def log_news_event(
     headline: str,
     source: str,

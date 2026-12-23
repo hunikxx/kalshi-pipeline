@@ -15,6 +15,7 @@ STORE_PATH = Path(__file__).parent / "followed_wallets.json"
 
 _addresses: set[str] = set()       # normalized (lowercase) wallet addresses
 _names: set[str] = set()           # normalized (lowercase, stripped) names
+_name_of: dict[str, str] = {}      # address → display name
 _loaded = False
 
 
@@ -38,7 +39,8 @@ def _load():
             name = entry.get("name")
             if addr:
                 _addresses.add(addr.lower())
-            if name:
+                _name_of[addr.lower()] = name or addr[:10]
+            elif name:  # display names aren't unique, so only rely on one when there's no address
                 _names.add(_normalize_name(name))
         log.info(f"Loaded {len(_addresses)} followed addresses, {len(_names)} followed names")
     except Exception as e:
@@ -53,6 +55,16 @@ def is_followed(wallet: str | None, name: str | None) -> bool:
     if name and _normalize_name(name) in _names:
         return True
     return False
+
+
+def followed_addresses() -> list[str]:
+    _load()
+    return sorted(_addresses)
+
+
+def followed_name(wallet: str) -> str:
+    _load()
+    return _name_of.get(wallet.lower(), wallet[:10])
 
 
 def followed_count() -> tuple[int, int]:

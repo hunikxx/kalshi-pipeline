@@ -25,6 +25,9 @@ TELEGRAM_CHANNEL_IDS = [
     c.strip() for c in os.getenv("TELEGRAM_CHANNEL_IDS", "").split(",") if c.strip()
 ]
 
+# --- SEC EDGAR (optional, filings shadow test) ---
+EDGAR_USER_AGENT = os.getenv("EDGAR_USER_AGENT", "")  # SEC asks for a name and email
+
 # --- NewsAPI (optional, RSS fallback) ---
 NEWSAPI_KEY = os.getenv("NEWSAPI_KEY", "")
 

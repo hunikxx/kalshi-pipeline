@@ -30,6 +30,7 @@ from matcher import match_news_to_markets, match_news_to_markets_broad
 from classifier import classify_async
 from polymarket_tracker import PolymarketTracker
 from telegram_notifier import send_text
+import edgar_shadow
 import sports
 
 console = Console()
@@ -93,6 +94,9 @@ class PipelineV4:
                 self._supervise("Kalshi whale signals", self._process_flow_signals),  # Kalshi whale trades → auto-trade
                 self._supervise("Polymarket tracker", self._wait_then_start_poly),    # Polymarket whale tracking → trade on Kalshi
                 self._supervise("Polymarket signals", self._process_poly_signals),    # Polymarket whales → signals
+                self._supervise("Kalshi market index", self._refresh_index),          # exact Kalshi counterparts
+                self._supervise("followed wallets", self.poly_tracker.watch_followed),  # their trades, from the chain
+                self._supervise("SEC filings shadow test", lambda: edgar_shadow.run(self.poly_tracker.index)),  # logs only
                 self._supervise("order executor", self._execute_signals),
                 self._supervise("status printer", self._status_printer),
             )
@@ -488,6 +492,15 @@ class PipelineV4:
         except Exception as e:
             console.print(f"  [yellow]Holdings check error: {e}[/yellow]")
 
+    async def _refresh_index(self):
+        index = self.poly_tracker.index
+        while True:
+            await asyncio.get_event_loop().run_in_executor(None, index.refresh)
+            if not self.stats.get("indexed"):
+                console.print(f"  [bright_green][kalshi][/bright_green] Indexed {len(index)} non-sports markets for exact matching")
+            self.stats["indexed"] = len(index)
+            await asyncio.sleep(120)
+
     async def _wait_then_start_poly(self):
         """Wait for Kalshi markets to load, then start Polymarket tracker."""
         while not self.market_watcher.all_markets:
@@ -574,6 +587,7 @@ class PipelineV4:
                     news_source="polymarket",
                     classification=f"poly_{side.lower()}",
                     materiality=score / 100.0,
+                    limit_price=sig.get("limit_price", 0.0),
                 )
 
                 self.stats["signals_found"] += 1

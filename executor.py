@@ -20,6 +20,7 @@ _console = Console()
 # buying NO at q is an ask at 1 - q; selling a position is the reverse of buying it.
 ORDERS_PATH = "/portfolio/events/orders"
 ENTRY_SLIPPAGE_CENTS = 3  # pay up to the whale's price + 3¢ (the old +1/+2/+3¢ ladder's ceiling)
+MAX_ENTRY_CENTS = 96      # above this, fees and the odd wrong copy cost more than the upside
 EXIT_SLIPPAGE_CENTS = 3   # sell down to the best bid - 3¢
 
 
@@ -68,7 +69,7 @@ def _enter(signal: Signal) -> dict:
         return _log_and_return(signal, status="error_bad_price", order_id=None, detail=f"price {price}")
 
     # Whole cents are valid on every market's price grid
-    limit = min(99, round(price * 100) + ENTRY_SLIPPAGE_CENTS)
+    limit = min(MAX_ENTRY_CENTS, round(price * 100) + ENTRY_SLIPPAGE_CENTS)
     count = int(signal.bet_amount * 100 // limit)
     if count < 1:
         return _log_and_return(signal, status="error_zero_contracts", order_id=None)
