@@ -31,7 +31,7 @@ async def send_whale_alert(
 ):
     """
     Send a whale trade alert to Telegram.
-    $10K+ for non-sports, $30K+ for sports. Pass force=True to bypass threshold (e.g., followed wallets).
+    $10K+, or $30K+ for sports and 15-minute/hourly markets (sports=True). Pass force=True to bypass threshold (e.g., followed wallets).
     """
     token = config.TELEGRAM_BOT_TOKEN
     chat_ids = config.TELEGRAM_CHANNEL_IDS
@@ -40,7 +40,7 @@ async def send_whale_alert(
         return
 
     if not force:
-        # Sports gets higher threshold
+        # Sports and short markets get a higher threshold
         threshold = TELEGRAM_SPORTS_THRESHOLD_USD if sports else TELEGRAM_THRESHOLD_USD
         if value < threshold:
             return

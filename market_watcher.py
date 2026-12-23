@@ -10,7 +10,7 @@ import json
 import time
 import logging
 from datetime import datetime, timezone, timedelta
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from urllib.parse import urlparse
 
 import sports
@@ -29,6 +29,8 @@ log = logging.getLogger(__name__)
 
 WHALE_THRESHOLD_USD = 5000  # minimum trade value to display (dim)
 WHALE_ALERT_USD = 5000  # threshold for whale alert + auto-trade (non-sports only)
+MERGE_SECONDS = 0.05  # wait this long for the rest of an order's fills; they arrive within about 15 ms
+REPEAT_SECONDS = 300  # after a buy signal, ignore other whales in the same market for this long
 
 
 @dataclass
@@ -66,6 +68,17 @@ class KalshiTrade:
         return "YES" if self.taker_side == "yes" else "NO"
 
 
+def _merge(fills: list[KalshiTrade]) -> KalshiTrade:
+    """One order from its fills, at the average price."""
+    count = sum(f.count for f in fills)
+    return replace(
+        fills[0], count=count,
+        # Rounded so an order at exactly the price limit isn't pushed past it
+        yes_price=round(sum(f.yes_price * f.count for f in fills) / count, 6),
+        no_price=round(sum(f.no_price * f.count for f in fills) / count, 6),
+    )
+
+
 class MarketWatcher:
     """Loads Kalshi markets + streams trades via WebSocket."""
 
@@ -75,11 +88,14 @@ class MarketWatcher:
         self._market_lookup: dict[str, Market] = {}  # ticker → Market
         self._refresh_interval = 300
         self._ws_connected = False
-        self._seen_trade_ids: set[str] = set()
+        self._seen_trade_ids: dict[str, None] = {}  # oldest first
+        self._fills: dict[tuple, list[KalshiTrade]] = {}  # (ticker, side, time) → fills of one order so far
+        self._orders: set[asyncio.Task] = set()  # whale orders being processed
+        self._last_signal: dict[str, float] = {}  # ticker → time of the last buy signal
         self._last_ws_error_log = 0.0
         self._http_poll_interval = 10  # seconds between HTTP polls
         self.flow_alerts: list[dict] = []
-        self._whale_cluster: dict[str, list[float]] = {}  # ticker → [timestamps]
+        self._whale_cluster: dict[tuple[str, str], list[float]] = {}  # (ticker, side) → [timestamps]
         self.signal_queue: asyncio.Queue | None = None
         self.stats = {
             "ws_messages": 0,
@@ -115,21 +131,50 @@ class MarketWatcher:
             _console.print(f"  [red][kalshi][/red] Market refresh error: {e}")
 
     async def _process_trade(self, trade: KalshiTrade, source: str = "ws"):
-        """Process a single trade — detect whales and emit alerts."""
+        """Collect the fills of one order: a large one fills in pieces, all with the same timestamp."""
         if trade.trade_id in self._seen_trade_ids:
             return
-        self._seen_trade_ids.add(trade.trade_id)
+        self._seen_trade_ids[trade.trade_id] = None
 
         # Trim seen cache
         if len(self._seen_trade_ids) > 20_000:
-            self._seen_trade_ids = set(list(self._seen_trade_ids)[-10_000:])
-
-        value = trade.value_usd
+            self._seen_trade_ids = dict.fromkeys(list(self._seen_trade_ids)[-10_000:])
 
         if source == "ws":
             self.stats["ws_trades"] += 1
         else:
             self.stats["http_trades"] += 1
+
+        key = (trade.ticker, trade.taker_side, trade.created_time)
+        if key in self._fills:
+            self._fills[key].append(trade)
+            return
+        self._fills[key] = [trade]
+        # In two steps: if something held up the loop, fills already received get read in between
+        loop = asyncio.get_running_loop()
+        loop.call_later(MERGE_SECONDS - 0.01, loop.call_later, 0.01, self._start_order, key, source)
+
+    def _start_order(self, key: tuple, source: str):
+        """Process an order once its fills are in, without holding up the feed."""
+        task = asyncio.create_task(self._process_order(_merge(self._fills.pop(key)), source))
+        self._orders.add(task)
+        task.add_done_callback(self._order_done)
+
+    def _order_done(self, task: asyncio.Task):
+        self._orders.discard(task)
+        if not task.cancelled() and task.exception():
+            self._report_error(task.exception())
+
+    def _report_error(self, e: BaseException):
+        self.stats["ws_errors"] += 1
+        # A bug here would silently drop every whale, so surface it (rate-limited)
+        if time.time() - self._last_ws_error_log > 60:
+            self._last_ws_error_log = time.time()
+            log.warning(f"trade message error ({self.stats['ws_errors']} so far)", exc_info=e)
+
+    async def _process_order(self, trade: KalshiTrade, source: str):
+        """Detect whales and emit alerts. trade is a whole order, at its average price."""
+        value = trade.value_usd
 
         # Skip small trades
         if value < WHALE_THRESHOLD_USD:
@@ -141,11 +186,10 @@ class MarketWatcher:
 
         # Look up market title — fetch on-the-fly if unknown
         market = self._market_lookup.get(trade.ticker)
+        cached = market is not None
         if not market and trade.ticker:
             try:
-                market = await asyncio.get_event_loop().run_in_executor(
-                    None, lambda: fetch_market_by_ticker(trade.ticker)
-                )
+                market = await self._fetch_market(trade.ticker)
                 if market:
                     self._market_lookup[trade.ticker] = market
             except Exception:
@@ -160,7 +204,7 @@ class MarketWatcher:
             self.stats["whales_detected"] += 1
             color = "bright_red" if value >= 25_000 else ("bright_yellow" if value >= 10_000 else "bright_cyan")
             tier = "WHALE" if value >= 25_000 else ("BIG" if value >= 10_000 else "LARGE")
-            oi_str = f" [OI: ${market.open_interest:,.0f}]" if market and market.open_interest > 0 else ""
+            oi_str = f" [OI: {market.open_interest:,.0f} contracts]" if market and market.open_interest > 0 else ""
             ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
             _console.print(
                 f"  [{ts}] [{color}][{tier}][/{color}] "
@@ -195,8 +239,10 @@ class MarketWatcher:
             self.flow_alerts = self.flow_alerts[-50:]
 
             is_sports = sports.kalshi_is_sports(trade.ticker, market.legs if market else ())
+            is_short = sports.kalshi_is_short(
+                trade.ticker, market.end_date if market else "", market.legs if market else ())
 
-            # Telegram notification (sports use a higher threshold, handled inside)
+            # Telegram notification (sports and short markets use a higher threshold, handled inside)
             asyncio.create_task(send_whale_alert(
                 source="Kalshi",
                 title=trade.market_title,
@@ -204,19 +250,20 @@ class MarketWatcher:
                 value=value,
                 price=trade.side_price,
                 count=trade.count,
-                sports=is_sports,
+                sports=is_sports or is_short,
             ))
 
-            # Track whale clustering — how many whales on this ticker in last 10 min
+            # Track whale clustering — how many whales on this side of the market in last 10 min
             now = time.time()
-            if trade.ticker not in self._whale_cluster:
-                self._whale_cluster[trade.ticker] = []
-            self._whale_cluster[trade.ticker].append(now)
+            cluster = (trade.ticker, trade.side_label)
+            if cluster not in self._whale_cluster:
+                self._whale_cluster[cluster] = []
+            self._whale_cluster[cluster].append(now)
             # Trim to last 10 min
-            self._whale_cluster[trade.ticker] = [
-                t for t in self._whale_cluster[trade.ticker] if now - t < 600
+            self._whale_cluster[cluster] = [
+                t for t in self._whale_cluster[cluster] if now - t < 600
             ]
-            cluster_count = len(self._whale_cluster[trade.ticker])
+            cluster_count = len(self._whale_cluster[cluster])
 
             if cluster_count > 1:
                 _console.print(
@@ -224,8 +271,20 @@ class MarketWatcher:
                     f"{trade.ticker} — {cluster_count} whales in 10 min"
                 )
 
-            # Emit trade signal for auto-trading (skip sports)
-            if market and self.signal_queue and not is_sports:
+            # Emit trade signal for auto-trading (skip sports and short markets)
+            if market and self.signal_queue and not is_sports and not is_short:
+                waited = now - self._last_signal.get(trade.ticker, 0)
+                if waited < REPEAT_SECONDS:
+                    _console.print(
+                        f"    [dim]→ skipped auto-trade (this market had a signal {waited:.0f}s ago, "
+                        f"next one in {REPEAT_SECONDS - waited:.0f}s)[/dim]"
+                    )
+                    return
+                self._last_signal[trade.ticker] = now
+                if cached:
+                    # The bet is sized on open interest, which in a new market grows by the second.
+                    # Kalshi's figure is still 10-15s old, so bets in a market's first minute run high
+                    market = await self._fetch_market(trade.ticker) or replace(market, open_interest=0)
                 self.signal_queue.put_nowait({
                     "type": "flow_signal",
                     "market": market,
@@ -238,6 +297,8 @@ class MarketWatcher:
                 })
             elif is_sports:
                 _console.print(f"    [dim]→ skipped auto-trade (sports)[/dim]")
+            elif is_short:
+                _console.print(f"    [dim]→ skipped auto-trade (15-minute or hourly market)[/dim]")
 
         else:
             # Log smaller notable trades dimly
@@ -246,6 +307,10 @@ class MarketWatcher:
                 f"({trade.count}@${trade.side_price:.2f}) "
                 f"\"{trade.market_title[:40]}\" [{source}][/dim]"
             )
+
+    @staticmethod
+    async def _fetch_market(ticker: str) -> Market | None:
+        return await asyncio.get_running_loop().run_in_executor(None, lambda: fetch_market_by_ticker(ticker))
 
     async def _connect_trade_websocket(self):
         """Connect to Kalshi WebSocket trade channel — real-time trade feed."""
@@ -292,12 +357,8 @@ class MarketWatcher:
                         try:
                             data = json.loads(msg)
                             await self._handle_trade_message(data)
-                        except Exception:
-                            self.stats["ws_errors"] += 1
-                            # A bug here would silently drop every whale, so surface it (rate-limited)
-                            if time.time() - self._last_ws_error_log > 60:
-                                self._last_ws_error_log = time.time()
-                                log.warning(f"trade message error ({self.stats['ws_errors']} so far)", exc_info=True)
+                        except Exception as e:
+                            self._report_error(e)
                             continue
 
             except Exception as e:
@@ -343,7 +404,7 @@ class MarketWatcher:
                 yes_price=yes_p,  # already in dollars (0-1)
                 no_price=no_p,
                 taker_side=t.get("taker_outcome_side") or t.get("taker_side", "yes"),  # taker_side is deprecated
-                created_time=t.get("ts", t.get("created_time", "")),
+                created_time=t.get("ts_ms") or t.get("ts") or t.get("created_time", ""),
             )
         except (ValueError, TypeError):
             return None

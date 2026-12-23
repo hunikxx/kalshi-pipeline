@@ -75,6 +75,11 @@ def _enter(signal: Signal) -> dict:
     pos = positions.get(signal.market.condition_id)
     if pos and pos.exit_reason and pos.side == signal.side:
         return _log_and_return(signal, status="skipped_exiting", order_id=None, detail="this position is being sold")
+    if pos and pos.side != signal.side and any(w.get("followed") for w in pos.whales):
+        # Buying the other side would sell it, and that's up to the wallet it copies
+        if not (signal.whale and signal.whale.get("followed")):
+            return _log_and_return(signal, status="skipped_followed", order_id=None,
+                                   detail=f"would undo the {pos.side} copied from a followed wallet")
 
     price = signal.limit_price or (signal.market.yes_price if buy_yes else signal.market.no_price)
     if not 0 < price < 1:

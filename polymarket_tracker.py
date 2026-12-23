@@ -44,8 +44,7 @@ FOLLOWED_MIN_USD = 100  # smaller fills by followed wallets are tests or dust
 POLL_INTERVAL = 5  # seconds between polls (speed premium)
 MAX_TRADE_AGE_SECONDS = 60  # older trades (restart backlog, feed lag) have no edge left
 
-# Only track whales in these sectors
-TRACKED_SECTORS = {"politics", "crypto", "economy", "ai_tech", "science", "world", "entertainment"}
+# Only for the label shown with each trade: every sector but sports is tracked
 SECTOR_KEYWORDS = {
     "politics": [
         "president", "election", "trump", "biden", "congress", "senate", "governor",
@@ -158,7 +157,7 @@ class PolymarketTracker:
 
     def __init__(self, min_trade_usd: int = 25_000):
         self.min_trade_usd = min_trade_usd
-        self._seen_tx: set[str] = set()  # tx hashes already processed
+        self._seen_tx: dict[str, None] = {}  # tx hashes already processed, oldest first
         self._chain_tx: set[str] = set()  # of those, the ones first seen on-chain
         self._last_bets: dict[tuple[str, str], WhaleTrade] = {}  # (wallet, condition) → latest trade
         self._sale_checks: dict[tuple[str, str], asyncio.Task] = {}  # (wallet, condition) → check under way
@@ -169,9 +168,8 @@ class PolymarketTracker:
         self._wallets: dict[str, WalletProfile] = {}  # hash → profile
         self._market_cache: dict[str, str] = {}  # poly condition_id → kalshi ticker
         self.signal_queue: asyncio.Queue | None = None
-        self.kalshi_markets: list[Market] = []  # set by pipeline
         self.recent_alerts: list[dict] = []  # for dashboard
-        self._recent_signals: dict[str, float] = {}  # kalshi ticker → last signal timestamp
+        self._recent_signals: dict[tuple[str, bool], float] = {}  # (kalshi ticker, from a followed wallet) → last signal timestamp
         self._signal_cooldown = 300  # 5 min cooldown per market
         # Exit strategy
         self.stats = {
@@ -190,7 +188,7 @@ class PolymarketTracker:
 
     @staticmethod
     def _detect_sector(title: str) -> str | None:
-        """Check if a market title belongs to a tracked sector."""
+        """Which sector a market title sounds like."""
         lower = title.lower()
         for sector, keywords in SECTOR_KEYWORDS.items():
             if any(kw in lower for kw in keywords):
@@ -249,14 +247,14 @@ class PolymarketTracker:
                     token_id=t.get("token_id", ""),
                 )
                 trades.append(trade)
-                self._seen_tx.add(tx)
+                self._seen_tx[tx] = None
 
             if not self._primed:
                 # Startup: these trades predate this run, and a previous run may already have
                 # acted on them, so record them as seen without trading. One may still be a
                 # copied wallet turning around, which check_whales_left() looks for
                 self._primed = True
-                self._seen_tx.update(t.get("transaction_hash", "") for t in raw)
+                self._seen_tx.update(dict.fromkeys(t.get("transaction_hash", "") for t in raw))
                 for trade in trades:
                     self._note_bet(trade)
                 _console.print(f"  [dim][poly] startup: {len(raw)} recent trades marked seen, not traded[/dim]")
@@ -264,7 +262,7 @@ class PolymarketTracker:
 
             # Trim seen cache
             if len(self._seen_tx) > 10_000:
-                self._seen_tx = set(list(self._seen_tx)[-5_000:])
+                self._seen_tx = dict.fromkeys(list(self._seen_tx)[-5_000:])
 
             return trades
 
@@ -306,60 +304,6 @@ class PolymarketTracker:
         if profile.is_repeat:
             return "repeat_whale"
 
-        return None
-
-    _STOPWORDS = {
-        "will", "the", "a", "an", "be", "by", "in", "on", "at", "to",
-        "of", "for", "is", "it", "this", "that", "and", "or", "not",
-        "before", "after", "end", "yes", "no", "any", "has", "have",
-        "does", "do", "than", "more", "less", "over", "under", "above",
-        "below", "through", "during", "between", "reach", "exceed",
-        "next", "first", "last", "new", "become", "win", "get",
-    }
-
-    @staticmethod
-    def _extract_keywords(title: str) -> set[str]:
-        """Extract meaningful keywords, ignoring boilerplate."""
-        words = title.lower().split()
-        return {
-            w.strip("?.,!\"'()[]")
-            for w in words
-            if w.strip("?.,!\"'()[]") not in PolymarketTracker._STOPWORDS
-            and len(w.strip("?.,!\"'()[]")) > 2
-        }
-
-    def _match_to_kalshi(self, poly_title: str) -> Market | None:
-        """Find best matching Kalshi market by keyword overlap."""
-        if not self.kalshi_markets:
-            return None
-
-        poly_kw = self._extract_keywords(poly_title)
-        if not poly_kw:
-            return None
-
-        best_match = None
-        best_score = 0.0
-
-        for market in self.kalshi_markets:
-            kalshi_kw = self._extract_keywords(market.question)
-            if not kalshi_kw:
-                continue
-
-            overlap = len(poly_kw & kalshi_kw)
-            if overlap == 0:
-                continue
-
-            # Jaccard similarity — overlap / union
-            union = len(poly_kw | kalshi_kw)
-            score = overlap / union
-
-            if score > best_score:
-                best_score = score
-                best_match = market
-
-        # Need at least 30% keyword overlap to match cross-platform
-        if best_score >= 0.30 and best_match:
-            return best_match
         return None
 
     def _score_alert(self, trade: WhaleTrade, profile: WalletProfile, pattern: str | None, wallet_stats: WalletStats | None = None) -> int:
@@ -411,7 +355,7 @@ class PolymarketTracker:
 
     def _check_exit_reversal(self, trade: WhaleTrade) -> list[tuple[positions.Position, dict]]:
         """Exit 1: The same wallet that triggered our entry now bets the opposite way."""
-        return [(pos, w) for pos in positions.all_open() for w in pos.whales if self._turned_around(pos, w, trade)]
+        return [(pos, w) for pos in positions.all_open() for w in pos.deciding if self._turned_around(pos, w, trade)]
 
     @staticmethod
     def _turned_around(pos: positions.Position, whale: dict, trade: WhaleTrade) -> bool:
@@ -451,13 +395,7 @@ class PolymarketTracker:
         if await sports.polymarket_is_sports(trade.event_slug, trade.market_slug):
             return
 
-        if followed:
-            sector = self._detect_sector(trade.market_title) or "followed"
-        else:
-            # Regular path: must match a tracked sector
-            sector = self._detect_sector(trade.market_title)
-            if not sector:
-                return
+        sector = self._detect_sector(trade.market_title) or "other"
 
         self.stats["whales_detected"] += 1
         if followed:
@@ -473,7 +411,7 @@ class PolymarketTracker:
         followed_sale = followed and (
             trade.side == "SELL" or bool(against) and not self._opens_position(trade, await self._shares_behind(trade)))
         if not followed_sale:
-            for pos, _ in against:
+            for pos, _ in self._check_exit_reversal(trade):  # again: it may have changed during the wait above
                 self.stats["exits_reversal"] += 1
                 self._request_exit(pos, "reversal")
         elif against and (trade.wallet, trade.condition_id) not in self._sale_checks:
@@ -570,12 +508,13 @@ class PolymarketTracker:
 
         # Match to Kalshi and emit signal
         if score >= 35:
-            if followed:
-                kalshi_market = await self._exact_match(trade)
-            else:
-                kalshi_market = self._match_to_kalshi(trade.market_title)
+            kalshi_market = await self._exact_match(trade)
             if kalshi_market and sports.kalshi_is_sports(kalshi_market.condition_id, kalshi_market.legs):
                 _console.print(f"    [dim]→ skipped (matched Kalshi market is sports: {kalshi_market.condition_id})[/dim]")
+                return
+            if kalshi_market and not followed and sports.kalshi_is_short(
+                    kalshi_market.condition_id, kalshi_market.end_date, kalshi_market.legs):
+                _console.print(f"    [dim]→ skipped (matched a 15-minute or hourly market: {kalshi_market.condition_id})[/dim]")
                 return
             if kalshi_market:
                 self.stats["kalshi_matches"] += 1
@@ -596,24 +535,6 @@ class PolymarketTracker:
                         _console.print(f"    [dim]→ skipped (outcome {trade.outcome!r} has no YES/NO direction)[/dim]")
                         return
 
-                    quote = self._quote_problem(trade, kalshi_market, whale_price) if followed else asyncio.sleep(0)
-                    problem, behind = await asyncio.gather(quote, self._shares_behind(trade))
-                    if followed and not self._opens_position(trade, behind):
-                        problem = "it closes a position of theirs" if behind is not None else "couldn't read their position"
-                    if problem:
-                        _console.print(f"    [yellow]→ skipped ({problem})[/yellow]")
-                        return
-
-                    # Cooldown: one signal per market per 5 min
-                    now = time.time()
-                    last = self._recent_signals.get(kalshi_market.condition_id, 0)
-                    if now - last < self._signal_cooldown:
-                        _console.print(
-                            f"    [dim]→ skipped (cooldown {int(self._signal_cooldown - (now - last))}s remaining)[/dim]"
-                        )
-                        return
-                    self._recent_signals[kalshi_market.condition_id] = now
-
                     side = "YES" if trade.direction == "bullish" else "NO"
 
                     # Fade logic: if wallet is a consistent loser, bet opposite
@@ -629,6 +550,25 @@ class PolymarketTracker:
                             f"wallet WR {wallet_stats.win_rate_pct:.0f}% — betting OPPOSITE ({side})"
                         )
                         wallet_mult = abs(wallet_mult)
+
+                    problem, behind = await asyncio.gather(
+                        self._quote_problem(trade, kalshi_market, side, whale_price), self._shares_behind(trade))
+                    if followed and not self._opens_position(trade, behind):
+                        problem = "it closes a position of theirs" if behind is not None else "couldn't read their position"
+                    if problem:
+                        _console.print(f"    [yellow]→ skipped ({problem})[/yellow]")
+                        return
+
+                    # Cooldown: one signal per market per 5 min. Followed wallets only wait for each other
+                    now = time.time()
+                    ticker = kalshi_market.condition_id
+                    last = max(self._recent_signals.get((ticker, f), 0) for f in ([True] if followed else [True, False]))
+                    if now - last < self._signal_cooldown:
+                        _console.print(
+                            f"    [dim]→ skipped (cooldown {int(self._signal_cooldown - (now - last))}s remaining)[/dim]"
+                        )
+                        return
+                    self._recent_signals[ticker, followed] = now
 
                     self.stats["signals_emitted"] += 1
                     self.signal_queue.put_nowait({
@@ -648,7 +588,8 @@ class PolymarketTracker:
                         # Kept with the position if the order fills, to notice when the whale gets out
                         "whale": {
                             "wallet": trade.wallet, "condition": trade.condition_id, "outcome": trade.outcome,
-                            "faded": not followed and wallet_stats.bet_multiplier < 0, "since": trade.timestamp,
+                            "faded": not followed and wallet_stats.bet_multiplier < 0, "followed": followed,
+                            "since": trade.timestamp,
                             "peak": max(0, min(trade.shares, behind)) if behind is not None else trade.shares,
                         },
                     })
@@ -683,14 +624,14 @@ class PolymarketTracker:
             pos = positions.get(ticker)  # it may have changed while the ones before it were checked
             if not pos or pos.exit_reason:
                 continue
-            bets = [(w, self._last_bets.get((w["wallet"], w["condition"]))) for w in pos.whales]
+            bets = [(w, self._last_bets.get((w["wallet"], w["condition"]))) for w in pos.deciding]
             if any(bet and self._turned_around(pos, w, bet) for w, bet in bets):
                 # Its turnaround came before our order was recorded, or while the bot was off
                 self._request_exit(pos, "reversal")
                 continue
             if pos.is_new:  # Polymarket's data may not show the copied trade yet
                 continue
-            for w in pos.whales:
+            for w in pos.deciding:
                 if w["peak"] and await self._whale_left(pos, w):
                     self._request_exit(pos, "whale left")
                     break
@@ -776,10 +717,10 @@ class PolymarketTracker:
         resp.raise_for_status()
         return sum(float(a["size"]) for a in resp.json()["data"])
 
-    async def _quote_problem(self, trade: WhaleTrade, market: Market, whale_price: float) -> str | None:
-        """Why Kalshi's price says not to copy, if it does.
+    async def _quote_problem(self, trade: WhaleTrade, market: Market, side: str, price: float) -> str | None:
+        """Why Kalshi's price says not to buy side there at price (what it cost on Polymarket), if it does.
 
-        Kalshi asking much less than the whale paid is an opportunity if it's just slow to react, but
+        Kalshi asking much less than Polymarket is an opportunity if it's just slow to react, but
         if the two venues already disagreed before the trade, their settlement rules probably differ.
         """
         def apart(a: float, b: float) -> bool:
@@ -793,21 +734,22 @@ class PolymarketTracker:
                                                    "end": trade.timestamp - 1800}))
             book.raise_for_status()
             # Buying one side fills against bids for the other
-            against = "no_dollars" if trade.direction == "bullish" else "yes_dollars"
+            against = "no_dollars" if side == "YES" else "yes_dollars"
             bids = (book.json().get("orderbook_fp") or {}).get(against) or []
         except Exception as e:
             return f"couldn't read Kalshi's quote: {type(e).__name__}"
         if not bids:
             return "nothing for sale on Kalshi"
         ask = 1 - float(bids[-1][0])
-        if ask >= whale_price or not apart(ask, whale_price):
+        if ask >= price or not apart(ask, price):
             return None
         past = (history.json().get("data") or []) if history.status_code == 200 else []
         if past:
             before = float(past[-1]["price"])
-            if not apart(ask, before if trade.side == "BUY" else 1 - before):
+            traded = "YES" if (trade.direction == "bullish") == (trade.side == "BUY") else "NO"
+            if not apart(ask, before if side == traded else 1 - before):
                 return None
-        return f"Kalshi asks {ask:.2f} but the whale paid {whale_price:.2f}, and not because of news: rules probably differ"
+        return f"Kalshi asks {ask:.2f} for {side} but Polymarket {price:.2f}, and not because of news: rules probably differ"
 
     async def watch_followed(self):
         """Copy followed wallets straight from the chain: ~1s after they trade, at any size."""
@@ -821,11 +763,11 @@ class PolymarketTracker:
         if fill["usd"] < FOLLOWED_MIN_USD or (tx in self._seen_tx and tx not in self._chain_tx):
             return
         self._chain_tx.add(tx)
-        self._seen_tx.add(tx)  # the polled feed will show it again in a few seconds
+        self._seen_tx[tx] = None  # the polled feed will show it again in a few seconds
         try:
             market = await self._token_market(fill["token_id"])
         except Exception:
-            self._seen_tx.discard(tx)
+            self._seen_tx.pop(tx, None)
             raise
         await self._handle_trade(WhaleTrade(
             wallet=fill["wallet"], wallet_hash=self._hash_wallet(fill["wallet"]), name=followed_name(fill["wallet"]),
@@ -849,11 +791,10 @@ class PolymarketTracker:
 
     async def run(self):
         """Main polling loop."""
-        sectors = ", ".join(s.upper() for s in TRACKED_SECTORS)
         _console.print(
             f"  [bright_magenta][poly][/bright_magenta] "
             f"Polymarket whale tracker started | "
-            f"sectors: {sectors} | "
+            f"sectors: all but sports | "
             f"threshold: ${self.min_trade_usd:,} | "
             f"poll: {POLL_INTERVAL}s"
         )

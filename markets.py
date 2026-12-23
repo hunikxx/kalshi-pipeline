@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
@@ -115,7 +116,7 @@ def fetch_active_markets(limit: int = 500) -> list[Market]:
                     vol_24h = float(m.get("volume_24h_fp", 0) or 0)
                     vol_total = float(m.get("volume_fp", 0) or 0)
                     liquidity = float(m.get("liquidity_dollars", 0) or 0)
-                    open_interest = float(m.get("open_interest", 0) or 0)
+                    open_interest = float(m.get("open_interest_fp", 0) or 0)
 
                     title = m.get("title", m.get("yes_sub_title", ticker))
 
@@ -164,6 +165,7 @@ def fetch_market_by_ticker(ticker: str) -> Market | None:
     try:
         resp = httpx.get(
             f"{config.KALSHI_HOST}{endpoint}",
+            params={"_cb": str(time.time_ns())},  # skips Kalshi's shared 5s cache
             headers=headers,
             timeout=10,
         )
@@ -195,7 +197,7 @@ def fetch_market_by_ticker(ticker: str) -> Market | None:
         ],
         event_ticker=m.get("event_ticker", ""),
         liquidity=float(m.get("liquidity_dollars", 0) or 0),
-        open_interest=float(m.get("open_interest", 0) or 0),
+        open_interest=float(m.get("open_interest_fp", 0) or 0),
         legs=legs,
     )
 

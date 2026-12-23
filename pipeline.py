@@ -108,7 +108,7 @@ class PipelineV4:
             await asyncio.gather(
                 self._supervise("market watcher", self.market_watcher.run),           # Kalshi markets + WebSocket trade feed
                 self._supervise("Kalshi whale signals", self._process_flow_signals),  # Kalshi whale trades → auto-trade
-                self._supervise("Polymarket tracker", self._wait_then_start_poly),    # Polymarket whale tracking → trade on Kalshi
+                self._supervise("Polymarket tracker", self.poly_tracker.run),         # Polymarket whale tracking → trade on Kalshi
                 self._supervise("Polymarket signals", self._process_poly_signals),    # Polymarket whales → signals
                 self._supervise("Kalshi market index", self._refresh_index),          # exact Kalshi counterparts
                 self._supervise("followed wallets", self.poly_tracker.watch_followed),  # their trades, from the chain
@@ -522,17 +522,6 @@ class PipelineV4:
             self.stats["indexed"] = len(index)
             await asyncio.sleep(120)
 
-    async def _wait_then_start_poly(self):
-        """Wait for Kalshi markets to load, then start Polymarket tracker."""
-        while not self.market_watcher.all_markets:
-            await asyncio.sleep(2)
-        self.poly_tracker.kalshi_markets = self.market_watcher.all_markets
-        console.print(
-            f"  [bright_magenta]Polymarket tracker loaded with "
-            f"{len(self.poly_tracker.kalshi_markets)} Kalshi markets for matching[/bright_magenta]"
-        )
-        await self.poly_tracker.run()
-
     async def _process_poly_signals(self):
         """Convert Polymarket whale signals into Kalshi trades."""
         poly_q = self.poly_tracker.signal_queue
@@ -610,13 +599,14 @@ class PipelineV4:
             market = flow["market"]
             side = flow["side"]
             size = flow["size"]
+            count = flow["count"]
             price = flow["price"]
             cluster_count = flow.get("cluster_count", 1)
 
             # OI ratio for scaling (no minimum threshold)
             oi = market.open_interest
             if oi > 0:
-                oi_ratio = size / oi
+                oi_ratio = count / oi  # both in contracts
             else:
                 oi_ratio = 0.10  # assume moderate if no OI data
 
@@ -684,6 +674,11 @@ class PipelineV4:
         while True:
             signal: Signal = await self.signal_queue.get()
             ticker = signal.market.condition_id
+            if signal.is_exit and not signal.limit_price:
+                pos = positions.get(ticker)
+                if pos and not pos.exit_reason:  # called off while it was queued
+                    self._exiting.discard(ticker)
+                    continue
             try:
                 result = await execute_trade_async(signal)
             finally:

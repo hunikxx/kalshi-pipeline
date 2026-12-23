@@ -24,7 +24,7 @@ from executor import MIN_EXIT_SHARE
 from positions import TAKE_PROFIT_PCT
 
 
-EITHER_MODE = ("low_bid", "no_bids", "no_position", "skipped_exiting")  # logged in dry runs and live alike
+EITHER_MODE = ("low_bid", "no_bids", "no_position", "skipped_exiting", "skipped_followed")  # logged in dry runs and live alike
 
 
 def _is_live_mode() -> bool:
@@ -128,18 +128,22 @@ def render_status() -> Panel:
     table.add_row("Kalshi Flow", f"[{POLY}]{len(kalshi_alerts)}[/{POLY}]")
     table.add_row("Total Signals", f"[{ACCENT}]{stats['total_trades']}[/{ACCENT}]")
     table.add_row("", "")
-    from market_watcher import WHALE_ALERT_USD, WHALE_THRESHOLD_USD
+    from market_watcher import REPEAT_SECONDS, WHALE_ALERT_USD, WHALE_THRESHOLD_USD
     from polymarket_tracker import POLL_INTERVAL
 
     table.add_row("Kalshi Whale", f"${WHALE_ALERT_USD:,.0f}+")
     table.add_row("Kalshi Display", f"${WHALE_THRESHOLD_USD:,.0f}+ dim")
-    table.add_row("Poly Whale", f"$20,000+")
-    table.add_row("Poly Match", "45%+ keyword")
+    table.add_row("Poly Whale", "$5,000+")
+    table.add_row("Poly Match", "same market only")
     table.add_row("Poly Poll", f"{POLL_INTERVAL}s")
     table.add_row("Sectors", f"[{POLY}]ALL (excl. sports)[/{POLY}]")
+    table.add_row("15-min / Hourly", "alerts only")
     table.add_row("Price Filter", "$0.05–$0.85")
-    table.add_row("Poly Score", "30+ to trade")
+    table.add_row("Poly Score", "35+ to trade")
+    table.add_row("Kalshi Bet", "share of open interest")
+    table.add_row("Poly Bet", "score x wallet record")
     table.add_row("Boosts", "sweet spot + cluster")
+    table.add_row("Kalshi Repeats", f"1 per market / {REPEAT_SECONDS // 60} min")
 
     return Panel(table, title="[bold]PIPELINE STATUS[/bold]", border_style="bright_green", box=box.ROUNDED)
 
@@ -230,7 +234,7 @@ def render_poly_whales() -> Panel:
     table.add_column("Score", justify="center", width=6)
 
     if not poly_alerts:
-        table.add_row(f"[{DIM}]Polling Polymarket for $25K+ trades...[/{DIM}]", "", "", "", "", "")
+        table.add_row(f"[{DIM}]Polling Polymarket for $5K+ trades...[/{DIM}]", "", "", "", "", "")
     else:
         for a in poly_alerts:
             created = a.get("created_at", "")[:19]
@@ -269,7 +273,7 @@ def render_poly_whales() -> Panel:
 
     return Panel(
         table,
-        title="[bold]POLYMARKET WHALES[/bold]  ·  Politics + Crypto · $25K+",
+        title="[bold]POLYMARKET WHALES[/bold]  ·  $5K+",
         border_style="bright_magenta",
         box=box.ROUNDED,
     )

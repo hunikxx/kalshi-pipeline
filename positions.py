@@ -32,7 +32,7 @@ class Position:
     side: str  # "YES" or "NO"
     count: float  # contracts
     entry_price: float  # average paid per contract for the side held, before fees
-    # Polymarket wallets it follows: {"wallet", "condition", "outcome", "faded", "since", "peak"}. since is
+    # Polymarket wallets it copies: {"wallet", "condition", "outcome", "faded", "followed", "since", "peak"}. since is
     # when the copied trade happened; peak is the most shares the wallet has held since then, net of the
     # other outcome (0 if it has none to watch, e.g. because the copied trade was a sale)
     whales: list[dict] = field(default_factory=list)
@@ -48,9 +48,14 @@ class Position:
     def is_new(self) -> bool:
         return time.time() - self.filled_at < KALSHI_LAG_SECONDS
 
+    @property
+    def deciding(self) -> list[dict]:
+        """The wallets that can close it by getting out: the followed ones, if it copies any."""
+        return [w for w in self.whales if w.get("followed")] or self.whales
+
     def watched(self, whale: dict) -> dict | None:
-        """This position's own entry for a wallet's holding, if there is one to watch."""
-        return next((w for w in self.whales if _same_holding(w, whale) and w["peak"]), None)
+        """This position's own entry for a wallet's holding, if it's one that can close it."""
+        return next((w for w in self.deciding if _same_holding(w, whale) and w["peak"]), None)
 
 
 @dataclass
@@ -225,6 +230,8 @@ def _add(conn, ticker: str, question: str, side: str, count: float, price: float
     pos.count += count
     pos.filled_at = time.time()
     if whale:
+        if whale.get("followed") and not any(w.get("followed") for w in pos.whales):
+            pos.exit_reason = ""  # only wallets that no longer decide can have asked for it
         same = [w for w in pos.whales if (w["wallet"], w["condition"]) == (whale["wallet"], whale["condition"])]
         peak = max([whale["peak"]] + [w["peak"] for w in same if _same_holding(w, whale)])
         pos.whales = [w for w in pos.whales if w not in same] + [{**whale, "peak": peak}]

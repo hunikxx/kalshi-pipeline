@@ -5,6 +5,7 @@ A whale-following prediction market bot that tracks large trades on both Polymar
 ```
 Kalshi WebSocket Trade Feed (real-time)
         ↓ detect $15K+ whale trades ($25K for sports)
+        ↓ add up the pieces of an order that fills in several trades
         ↓ fetch unknown markets on-the-fly
         ↓ price filter ($0.05–$0.85)
         ↓ OI-weighted bet sizing + sweet spot pricing + whale clustering
@@ -12,10 +13,10 @@ Kalshi WebSocket Trade Feed (real-time)
         ↓ auto-trade on Kalshi
 
 Polymarket Public API (5s polling)
-        ↓ detect $20K+ whale trades (politics + crypto)
+        ↓ detect $5K+ whale trades (everything but sports)
         ↓ track wallets — patterns: doubling down, flip, hedge, repeat
         ↓ score 0–100 → threshold 30+ to trade
-        ↓ keyword match to Kalshi market (45%+ Jaccard)
+        ↓ find the same market on Kalshi (same question and deadline), check its price
         ↓ auto-trade on Kalshi
 
 Both → SQLite log → live dashboard (P/L from Kalshi API) → exit on whale reversal or +69% price target
@@ -48,7 +49,7 @@ V4 relied on news classification with Claude. V5 pivots to a pure whale-followin
 
 **Dual-source whale tracking:**
 - **Kalshi WebSocket**: Real-time trade feed via `trade` channel — every executed trade streamed instantly
-- **Polymarket polling**: Public API polled every 5s for $20K+ trades in politics + crypto sectors
+- **Polymarket polling**: Public API polled every 5s for $5K+ trades in every sector but sports
 - **On-the-fly market fetch**: Unknown tickers are fetched from Kalshi API and cached — never misses a whale
 
 **Wallet intelligence (Polymarket):**
@@ -58,14 +59,14 @@ V4 relied on news classification with Claude. V5 pivots to a pure whale-followin
 - Score 30+ triggers auto-trade on matched Kalshi market
 
 **Cross-platform matching:**
-- Keyword Jaccard similarity (45% threshold) matches Polymarket titles to Kalshi markets
-- Stopword filtering for accurate matching
-- 5-minute cooldown per market prevents duplicate trades
+- A Polymarket trade is copied only if Kalshi has the same market: same question and deadline. Most other differences in the settlement rules aren't checked
+- Skipped if Kalshi was already much cheaper before the whale traded
+- 5-minute cooldown per market prevents duplicate trades. Followed wallets only wait for each other
 
 **Smart bet sizing:**
-- **Open interest weighting**: Whale trade as % of market OI scales the bet
+- **Open interest weighting**: The whale's contracts as % of the market's open interest scale the bet
 - **Sweet spot pricing**: Lower-priced contracts (more upside) get up to 1.5x bet multiplier
-- **Whale clustering**: 2+ whales on same market in 10 min = 1.5–2x bet boost
+- **Whale clustering**: 2+ whales on the same side of a market in 10 min = 1.5–2x bet boost
 - Price filter: only trade contracts between $0.05–$0.85
 
 **Order execution:**
@@ -210,24 +211,29 @@ cli.py              CLI — watch, run, backtest, calibrate, niche, verify, etc.
 WebSocket connects to `wss://api.elections.kalshi.com/trade-api/ws/v2` and subscribes to the `trade` channel. Every executed trade on Kalshi streams in real-time. HTTP polling (`/markets/trades`) activates as fallback if WebSocket drops.
 
 ### 2. Polymarket Whale Detection
-Public API polled every 5 seconds for trades $20K+ in politics and crypto sectors. Each trade's wallet address is tracked — the system builds a profile of repeat whales and detects behavioral patterns (doubling down, flipping, hedging).
+Public API polled every 5 seconds for trades $5K+ in every sector but sports, going by each event's own tags. Each trade's wallet address is tracked — the system builds a profile of repeat whales and detects behavioral patterns (doubling down, flipping, hedging).
 
 ### 3. Kalshi Whale Detection
 Trades $15K+ trigger auto-trade signals ($25K for sports markets). Unknown market tickers are fetched on-the-fly from the Kalshi API and cached. Contracts priced below $0.05 or above $0.85 are filtered out.
 
+A large order usually fills in several trades that share one timestamp. The bot waits 0.05s for all of them and treats them as one order, at the average price paid. After a buy signal, other whales in that market are still shown and alerted, but not copied for 5 minutes.
+
+Whales in 15-minute and hourly markets (Bitcoin, S&P 500 and so on) are never copied, and only alerted from $30K, like sports. A market counts as one if Kalshi labels its series that way and it closes within 26 hours. A followed wallet's trade is still copied.
+
 ### 4. Cross-Platform Matching
-Polymarket whale trades are matched to Kalshi markets by keyword Jaccard similarity (45% threshold). Stopwords are removed before comparison. Matched trades are scored 0–100 — score 35+ triggers a trade.
+A Polymarket whale trade is copied only onto the same market on Kalshi: the question and the deadline have to agree, including any deadline in Kalshi's rules (`kalshi_index.py`). Similar wording isn't enough, so most Polymarket markets have no match. Kalshi markets on someone leaving a job are left out unless announcing it is enough, as on Polymarket. Other differences in the rules aren't read and can slip through: for example, one site may pay when an IPO is priced and the other when trading starts. A trade is skipped if Kalshi was already much cheaper before the whale traded, which catches some of them. Trades are scored 0–100 — score 35+ triggers a trade.
 
 ### 5. Bet Sizing
-Bet amount ($1–$25) is calculated from multiple factors:
-- **OI ratio**: whale trade as percentage of market open interest
-- **Sweet spot pricing**: lower-priced contracts (more upside) get up to 1.5x multiplier
-- **Whale clustering**: multiple whales on same market in 10 min = 1.5–2x boost
+Polymarket copies are sized by the whale's score and win rate; followed wallets always get the maximum. Kalshi copies ($1 up to the maximum) are sized by:
+- **OI ratio**: the whale's contracts as a percentage of the market's open interest. Before the two multipliers below, 25% or more is a full-size bet and 5% a fifth of one. The minimum is $1. The figure is looked up right before the bet but Kalshi's data runs 10–15s behind, so bets in a market's first minute come out somewhat too big. If there's no figure, the bot assumes 10%
+- **Sweet spot pricing**: lower-priced contracts have more upside, so 1.5x at $0.35 and below, 1x at $0.65, down to 0.75x at $0.80 and above
+- **Whale clustering**: multiple whales on the same side of a market in 10 min = 1.5–2x boost
 
 ### 6. Order Execution
 Orders try at whale price +1¢. If not filled in 10s, bumps to +2¢, then +3¢. Auto-cancels after all attempts. Dry-run by default. Safety: $25 max bet, $100 daily limit. 5-minute cooldown per market.
 
 ### 7. Exit Strategy
+- **Followed wallets decide**: once a position copies a followed wallet, other whales can add to it but can't close it, reverse it or bet against it
 - **Whale reversal**: the Polymarket wallet we copied flips to the opposite side → sell. A followed wallet's sale only counts once it has sold most of its position, and never opens a bet. Buying the other outcome counts as a sale too, unless it goes well past what the wallet held
 - **Whale left**: every 60s the bot checks that each copied wallet still holds at least half of the most it has held since we copied it (its shares minus those of the other outcome) → otherwise sell. Redeeming a decided market isn't selling
 - **Price floor**: when a whale reverses or leaves, the bot sells at the best bid (down to 3¢ below it), but never below half the market price, the midpoint between the best bid and ask. If the best bid is under that, it keeps the position and looks again every 30s, so a losing position can be held longer. Meanwhile it skips new copies on that side of the market, and still sells once the bid is fair, even if the whale has come back
@@ -247,7 +253,8 @@ Orders try at whale price +1¢. If not filled in 10s, bumps to +2¢, then +3¢. 
 | `KALSHI_WHALE_USD` | `15000` | Kalshi trade size to auto-trade ($25K sports) |
 | `POLY_WHALE_USD` | `20000` | Polymarket trade size to track |
 | `POLY_SCORE_MIN` | `30` | Minimum Polymarket whale score to trade |
-| `POLY_MATCH_PCT` | `45%` | Keyword match threshold for cross-platform |
+| `MERGE_SECONDS` | `0.05` | How long to wait for the rest of a Kalshi order's trades (`market_watcher.py`) |
+| `REPEAT_SECONDS` | `300` | Kalshi whales in a market aren't copied again for this long (`market_watcher.py`) |
 | `PRICE_FILTER` | `$0.05–$0.85` | Only trade contracts in this range |
 | `TAKE_PROFIT_PCT` | `69%` | Sell when the bid is this far above what was paid (`positions.py`) |
 | `MIN_EXIT_SHARE` | `50%` | When a whale leaves, never sell below this share of the market price (`executor.py`) |
