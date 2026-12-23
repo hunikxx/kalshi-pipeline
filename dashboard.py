@@ -20,6 +20,7 @@ from rich import box
 
 import config
 import logger
+from positions import TAKE_PROFIT_PCT
 
 
 def _is_live_mode() -> bool:
@@ -115,7 +116,8 @@ def render_status() -> Panel:
     table.add_row("Mode", mode)
     table.add_row("", "")
     table.add_row("Max Bet", f"${config.MAX_BET_USD:.0f} (${config.MAX_BET_SPORTS_USD:.0f} sports)")
-    table.add_row("Daily Limit", f"${config.DAILY_LOSS_LIMIT_USD:.2f}")
+    table.add_row("Daily Limit", f"${config.DAILY_LOSS_LIMIT_USD:.2f} of buys")
+    table.add_row("Take Profit", f"+{TAKE_PROFIT_PCT:.0%} of cost")
     table.add_row("", "")
     table.add_row("Poly Whales", f"[{WHALE}]{len(poly_alerts)}[/{WHALE}]")
     table.add_row("Kalshi Flow", f"[{POLY}]{len(kalshi_alerts)}[/{POLY}]")
@@ -192,7 +194,7 @@ def render_performance() -> Panel:
     table.add_row("Total Value", f"[{ACCENT}]${total_bal:.2f}[/{ACCENT}]")
     table.add_row("Open Positions", f"[{ACCENT}]{pnl['open_positions']}[/{ACCENT}]")
     table.add_row("Unrealized P/L", f"[{pnl_color}]{pnl_sign}${unrealized:.2f}[/{pnl_color}]")
-    table.add_row("Realized P/L", f"[{rpnl_color}]{rpnl_sign}${realized:.2f}[/{rpnl_color}]")
+    table.add_row("Realized P/L (after fees)", f"[{rpnl_color}]{rpnl_sign}${realized:.2f}[/{rpnl_color}]")
     table.add_row("", "")
     table.add_row("Daily Exposure", f"[{ACCENT}]${daily_spent:.2f}[/{ACCENT}]")
     table.add_row("Total Wagered", f"[{ACCENT}]${total_wagered:.2f}[/{ACCENT}]")

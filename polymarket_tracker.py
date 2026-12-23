@@ -27,6 +27,7 @@ import httpx
 
 import config
 import logger as db_logger
+import positions
 from markets import Market
 from rich.console import Console
 
@@ -36,8 +37,9 @@ _console = Console()
 TRADES_URL = "https://data-api.polymarket.com/v2/trades"
 MARKETS_URL = "https://gamma-api.polymarket.com/markets"
 POSITIONS_URL = "https://data-api.polymarket.com/v2/positions"
+ACTIVITY_URL = "https://data-api.polymarket.com/v2/activity"
 PRICES_URL = "https://data-api.polymarket.com/v2/prices-history"
-POSITION_LAG_SECONDS = 10  # for a sale to show in the wallet's position
+POSITION_LAG_SECONDS = 10  # for a trade to show in the wallet's position
 FOLLOWED_MIN_USD = 100  # smaller fills by followed wallets are tests or dust
 POLL_INTERVAL = 5  # seconds between polls (speed premium)
 MAX_TRADE_AGE_SECONDS = 60  # older trades (restart backlog, feed lag) have no edge left
@@ -112,6 +114,10 @@ class WhaleTrade:
         return "unknown"
 
     @property
+    def shares(self) -> float:
+        return self.size / self.price
+
+    @property
     def age_seconds(self) -> float:
         return time.time() - self.timestamp
 
@@ -147,25 +153,6 @@ class WalletProfile:
         self.trades = self.trades[-50:]
 
 
-@dataclass
-class OpenPosition:
-    """Tracks an open position for exit strategy."""
-    kalshi_ticker: str
-    kalshi_market: Market
-    poly_condition_id: str
-    side: str  # "YES" or "NO"
-    entry_price: float  # Kalshi price at entry
-    bet_amount: float
-    entry_time: float  # timestamp
-    entry_wallet: str  # wallet hash that triggered entry
-    entry_score: int
-    poly_title: str
-
-    @property
-    def age_seconds(self) -> float:
-        return time.time() - self.entry_time
-
-
 class PolymarketTracker:
     """Polls Polymarket for whale trades and emits signals."""
 
@@ -173,6 +160,8 @@ class PolymarketTracker:
         self.min_trade_usd = min_trade_usd
         self._seen_tx: set[str] = set()  # tx hashes already processed
         self._chain_tx: set[str] = set()  # of those, the ones first seen on-chain
+        self._last_bets: dict[tuple[str, str], WhaleTrade] = {}  # (wallet, condition) → latest trade
+        self._sale_checks: dict[tuple[str, str], asyncio.Task] = {}  # (wallet, condition) → check under way
         self._tokens: dict[str, dict] = {}  # outcome token id → its market
         self._stale = 0
         self.index = KalshiIndex()  # exact Kalshi counterparts, for followed wallets
@@ -185,8 +174,6 @@ class PolymarketTracker:
         self._recent_signals: dict[str, float] = {}  # kalshi ticker → last signal timestamp
         self._signal_cooldown = 300  # 5 min cooldown per market
         # Exit strategy
-        self.open_positions: dict[str, OpenPosition] = {}  # kalshi ticker → position
-        self._price_target_pct = 0.69  # exit when price moves 69% above entry
         self.stats = {
             "polls": 0,
             "trades_seen": 0,
@@ -195,8 +182,6 @@ class PolymarketTracker:
             "kalshi_matches": 0,
             "signals_emitted": 0,
             "exits_reversal": 0,
-            "exits_price_target": 0,
-            "exits_contradicting": 0,
         }
 
     @staticmethod
@@ -230,14 +215,6 @@ class PolymarketTracker:
                 )
                 resp.raise_for_status()
                 raw = resp.json().get("data") or []
-
-            if not self._primed:
-                # Startup: these trades predate this run, and a previous run may already have
-                # acted on them, so record them as seen without trading
-                self._primed = True
-                self._seen_tx.update(t.get("transaction_hash", "") for t in raw)
-                _console.print(f"  [dim][poly] startup: {len(raw)} recent trades marked seen, not traded[/dim]")
-                return []
 
             trades = []
             for t in raw:
@@ -273,6 +250,17 @@ class PolymarketTracker:
                 )
                 trades.append(trade)
                 self._seen_tx.add(tx)
+
+            if not self._primed:
+                # Startup: these trades predate this run, and a previous run may already have
+                # acted on them, so record them as seen without trading. One may still be a
+                # copied wallet turning around, which check_whales_left() looks for
+                self._primed = True
+                self._seen_tx.update(t.get("transaction_hash", "") for t in raw)
+                for trade in trades:
+                    self._note_bet(trade)
+                _console.print(f"  [dim][poly] startup: {len(raw)} recent trades marked seen, not traded[/dim]")
+                return []
 
             # Trim seen cache
             if len(self._seen_tx) > 10_000:
@@ -421,88 +409,36 @@ class PolymarketTracker:
 
         return max(0, min(score, 100))
 
-    def _check_exit_reversal(self, trade: WhaleTrade) -> OpenPosition | None:
+    def _check_exit_reversal(self, trade: WhaleTrade) -> list[tuple[positions.Position, dict]]:
         """Exit 1: The same wallet that triggered our entry now bets the opposite way."""
-        for ticker, pos in self.open_positions.items():
-            if pos.poly_condition_id != trade.condition_id:
-                continue
-            if trade.wallet_hash != pos.entry_wallet:
-                continue
-            # Same wallet, same market — check if direction flipped
-            if trade.direction == "bullish" and pos.side == "NO":
-                return pos
-            if trade.direction == "bearish" and pos.side == "YES":
-                return pos
-        return None
+        return [(pos, w) for pos in positions.all_open() for w in pos.whales if self._turned_around(pos, w, trade)]
 
-    def _check_exit_contradicting(self, trade: WhaleTrade) -> OpenPosition | None:
-        """Exit 4: A BIGGER whale bets the opposite way on the same market."""
-        for ticker, pos in self.open_positions.items():
-            if pos.poly_condition_id != trade.condition_id:
-                continue
-            # Must be opposite direction
-            if trade.direction == "bullish" and pos.side == "YES":
-                continue
-            if trade.direction == "bearish" and pos.side == "NO":
-                continue
-            # Must be a bigger trade than what triggered our entry
-            if trade.size >= pos.bet_amount * 5:  # 5x our entry size in USD
-                return pos
-        return None
+    @staticmethod
+    def _turned_around(pos: positions.Position, whale: dict, trade: WhaleTrade) -> bool:
+        """Whether a trade by the wallet we copied, made after the one we copied, goes against our position."""
+        if (trade.wallet, trade.condition_id) != (whale["wallet"], whale["condition"]):
+            return False
+        if trade.direction == "unknown" or trade.timestamp <= whale["since"]:
+            return False
+        now_backs = "YES" if trade.direction == "bullish" else "NO"
+        # A faded wallet was on the other side from us to begin with
+        return now_backs == pos.side if whale["faded"] else now_backs != pos.side
 
-    def _check_exit_price_target(self) -> list[OpenPosition]:
-        """Exit 2: Kalshi price moved enough in our favor."""
-        exits = []
-        for ticker, pos in self.open_positions.items():
-            # Refresh current Kalshi price
-            current_market = None
-            for m in self.kalshi_markets:
-                if m.condition_id == pos.kalshi_ticker:
-                    current_market = m
-                    break
-            if not current_market:
-                continue
+    def _note_bet(self, trade: WhaleTrade):
+        """Remember a wallet's latest trade in a market. Followed wallets are judged on what they hold instead."""
+        last = self._last_bets.get((trade.wallet, trade.condition_id))
+        if not is_followed(trade.wallet, trade.name) and (not last or trade.timestamp > last.timestamp):
+            self._last_bets[trade.wallet, trade.condition_id] = trade
 
-            current_price = current_market.yes_price
-            if pos.side == "YES":
-                profit = current_price - pos.entry_price
-            else:
-                profit = pos.entry_price - current_price
-
-            # Proportionate target: 39% of entry price
-            target = pos.entry_price * self._price_target_pct
-            if profit >= target:
-                exits.append(pos)
-        return exits
-
-    def _emit_exit_signal(self, pos: OpenPosition, reason: str):
-        """Send exit signal to pipeline."""
-        if not self.signal_queue:
-            return
-
-        exit_side = "NO" if pos.side == "YES" else "YES"
-
-        self.signal_queue.put_nowait({
-            "type": "poly_exit",
-            "market": pos.kalshi_market,
-            "side": exit_side,
-            "size": pos.bet_amount,
-            "score": pos.entry_score,
-            "pattern": reason,
-            "wallet_name": f"EXIT:{reason}",
-            "poly_price": 0,
-        })
-
+    def _request_exit(self, pos: positions.Position, reason: str):
+        """Ask the pipeline to sell. The request is saved with the position, so it's retried until it fills."""
+        positions.request_exit(pos.ticker, reason)
+        if self.signal_queue:
+            self.signal_queue.put_nowait({"type": "poly_exit", "ticker": pos.ticker})
         _console.print(
             f"  [bright_red]EXIT {reason.upper()}[/bright_red] "
-            f"{exit_side} ${pos.bet_amount:.2f} "
-            f"on \"{pos.kalshi_market.question[:40]}...\" "
-            f"(was {pos.side} @{pos.entry_price:.2f})"
+            f"{pos.count:g} {pos.side} on \"{pos.question[:40]}...\" (bought @{pos.entry_price:.2f})"
         )
-
-        # Remove position
-        if pos.kalshi_ticker in self.open_positions:
-            del self.open_positions[pos.kalshi_ticker]
 
     async def _handle_trade(self, trade: WhaleTrade):
         """Alert on one trade and, if it qualifies, emit a signal to copy it on Kalshi."""
@@ -529,16 +465,19 @@ class PolymarketTracker:
             self.stats["followed_trades"] += 1
 
         # --- EXIT CHECK 1: Whale reversal (same wallet flips) ---
-        # A followed wallet's sale too small for the polled feed may just be a trim: that isn't a bet
-        # the other way, and it only closes our copy once most of the position is gone
-        trimming = followed and trade.side == "SELL" and trade.size < self.min_trade_usd
-        rev_pos = self._check_exit_reversal(trade)
-        if rev_pos and trimming and not (
-                await self._mostly_sold(trade) and self.open_positions.get(rev_pos.kalshi_ticker) is rev_pos):
-            rev_pos = None
-        if rev_pos:
-            self.stats["exits_reversal"] += 1
-            self._emit_exit_signal(rev_pos, "reversal")
+        # A followed wallet selling is taking profit, not betting the other way: it never opens a
+        # position, and only closes our copy once most of the wallet's position is gone. Buying the
+        # other outcome is another way to sell, unless they buy well past what they held
+        self._note_bet(trade)
+        against = self._check_exit_reversal(trade)
+        followed_sale = followed and (
+            trade.side == "SELL" or bool(against) and not self._opens_position(trade, await self._shares_behind(trade)))
+        if not followed_sale:
+            for pos, _ in against:
+                self.stats["exits_reversal"] += 1
+                self._request_exit(pos, "reversal")
+        elif against and (trade.wallet, trade.condition_id) not in self._sale_checks:
+            self._sale_checks[trade.wallet, trade.condition_id] = asyncio.create_task(self._exit_if_sold(trade))
 
         # Track wallet
         profile = self._track_wallet(trade)
@@ -626,7 +565,7 @@ class PolymarketTracker:
             market_price=trade.price,
         )
 
-        if trimming:
+        if followed_sale:
             return
 
         # Match to Kalshi and emit signal
@@ -657,7 +596,11 @@ class PolymarketTracker:
                         _console.print(f"    [dim]→ skipped (outcome {trade.outcome!r} has no YES/NO direction)[/dim]")
                         return
 
-                    if followed and (problem := await self._quote_problem(trade, kalshi_market, whale_price)):
+                    quote = self._quote_problem(trade, kalshi_market, whale_price) if followed else asyncio.sleep(0)
+                    problem, behind = await asyncio.gather(quote, self._shares_behind(trade))
+                    if followed and not self._opens_position(trade, behind):
+                        problem = "it closes a position of theirs" if behind is not None else "couldn't read their position"
+                    if problem:
                         _console.print(f"    [yellow]→ skipped ({problem})[/yellow]")
                         return
 
@@ -702,23 +645,13 @@ class PolymarketTracker:
                         "wallet_tier": "followed" if followed else (wallet_stats.tier if wallet_stats else "unknown"),
                         "wallet_multiplier": wallet_mult,
                         "followed": followed,
+                        # Kept with the position if the order fills, to notice when the whale gets out
+                        "whale": {
+                            "wallet": trade.wallet, "condition": trade.condition_id, "outcome": trade.outcome,
+                            "faded": not followed and wallet_stats.bet_multiplier < 0, "since": trade.timestamp,
+                            "peak": max(0, min(trade.shares, behind)) if behind is not None else trade.shares,
+                        },
                     })
-                    # Track open position for exit strategy
-                    bet_frac = min((score - 30) / 70.0, 1.0)
-                    bet_amt = round(max(1.0, config.MAX_BET_USD * bet_frac), 2)
-                    self.open_positions[kalshi_market.condition_id] = OpenPosition(
-                        kalshi_ticker=kalshi_market.condition_id,
-                        kalshi_market=kalshi_market,
-                        poly_condition_id=trade.condition_id,
-                        side=side,
-                        entry_price=kalshi_market.yes_price,
-                        bet_amount=bet_amt,
-                        entry_time=time.time(),
-                        entry_wallet=trade.wallet_hash,
-                        entry_score=score,
-                        poly_title=trade.market_title,
-                    )
-
                     _console.print(
                         f"    [bright_magenta]→ SIGNAL {side}[/bright_magenta] "
                         f"score:{score} ${trade.size:,.0f} whale "
@@ -733,19 +666,115 @@ class PolymarketTracker:
             return None
         return self.index.find(trade.market_title, ends)
 
-    async def _mostly_sold(self, trade: WhaleTrade) -> bool:
-        """Whether the wallet now holds under half of what it ever bought of this outcome."""
-        await asyncio.sleep(POSITION_LAG_SECONDS)
+    async def _exit_if_sold(self, trade: WhaleTrade):
+        """After a followed wallet's sale: once it shows in the wallet's position, exit if most of that is gone."""
         try:
-            async with httpx.AsyncClient() as client:
-                resp = await client.get(POSITIONS_URL, timeout=10, params={
-                    "user": trade.wallet, "condition": trade.condition_id, "_cb": str(time.time_ns())})
-            resp.raise_for_status()
-            held = [p for p in resp.json()["data"] if p["outcome"] == trade.outcome]
-        except Exception as e:
-            log.warning(f"couldn't check {trade.name}'s position: {type(e).__name__}: {e}")
+            await asyncio.sleep(POSITION_LAG_SECONDS)
+            for pos, whale in self._check_exit_reversal(trade):
+                if await self._whale_left(pos, whale):
+                    self.stats["exits_reversal"] += 1
+                    self._request_exit(pos, "reversal")
+        finally:
+            del self._sale_checks[trade.wallet, trade.condition_id]
+
+    async def check_whales_left(self):
+        """Ask for an exit wherever a copied wallet has sold out, in case its sales weren't seen."""
+        for ticker in [p.ticker for p in positions.all_open()]:
+            pos = positions.get(ticker)  # it may have changed while the ones before it were checked
+            if not pos or pos.exit_reason:
+                continue
+            bets = [(w, self._last_bets.get((w["wallet"], w["condition"]))) for w in pos.whales]
+            if any(bet and self._turned_around(pos, w, bet) for w, bet in bets):
+                # Its turnaround came before our order was recorded, or while the bot was off
+                self._request_exit(pos, "reversal")
+                continue
+            if pos.is_new:  # Polymarket's data may not show the copied trade yet
+                continue
+            for w in pos.whales:
+                if w["peak"] and await self._whale_left(pos, w):
+                    self._request_exit(pos, "whale left")
+                    break
+
+    async def _whale_left(self, pos: positions.Position, whale: dict) -> bool:
+        """Whether a copied wallet has sold over half of the most it held since we copied it."""
+        shares = await self._whale_shares(whale)
+        # Meanwhile the position may have been sold, or replaced by one that isn't this wallet's
+        now = positions.get(pos.ticker)
+        whale = now.watched(whale) if now and now.side == pos.side else None
+        if shares is None or not whale:
             return False
-        return not held or float(held[0]["current_size"]) < 0.5 * float(held[0]["total_size"])
+        if shares > whale["peak"]:
+            positions.raise_peak(pos.ticker, whale, shares)
+            return False
+        return shares < 0.5 * whale["peak"]
+
+    async def _whale_shares(self, whale: dict) -> float | None:
+        """Shares the wallet holds of the outcome it bought, net of the other. None if unknown or the market is decided."""
+        try:
+            held = await self._holdings(whale["wallet"], whale["condition"])
+            if whale["outcome"] not in held:  # sold-out positions are only listed as closed
+                held = {**await self._holdings(whale["wallet"], whale["condition"], status="CLOSED"), **held}
+            ours = held.get(whale["outcome"])
+            # Winnings get redeemed once a market is decided, which isn't selling
+            if not ours or not 0 < float(ours["current_price"]) < 1:
+                return None
+            shares = self._net(held, whale["outcome"])
+            if shares < 0.5 * whale["peak"] and whale["outcome"] == "No" and ours["negative_risk"]:
+                # No can be converted into Yes on every other outcome of the event, which is the same bet
+                shares = min(whale["peak"], shares + await self._converted(whale, ours["event_id"]))
+            return shares
+        except Exception as e:
+            log.warning(f"couldn't check {whale['wallet'][:10]}'s position: {type(e).__name__}: {e}")
+            return None
+
+    async def _shares_behind(self, trade: WhaleTrade) -> float | None:
+        """Shares the wallet holds of what it just bought, net of the other outcome. 0 for a sale, None if unknown."""
+        if trade.side == "SELL":
+            return 0
+        while True:
+            try:
+                held = await self._holdings(trade.wallet, trade.condition_id)
+            except Exception as e:
+                log.warning(f"couldn't check {trade.wallet[:10]}'s position: {type(e).__name__}: {e}")
+                return None
+            net = self._net(held, trade.outcome)
+            ours = held.get(trade.outcome)
+            if ours and ours["last_event_at"] >= trade.timestamp:
+                return net
+            # The API may not know of this trade yet. Its sizes update about 2s before last_event_at,
+            # so for a moment the trade can't be told apart from what the wallet held before
+            other = sum(float(p["current_size"]) for o, p in held.items() if o != trade.outcome)
+            if other < 0.5 * trade.shares:
+                return net + trade.shares  # a buy that opens a position, even if counted twice
+            if trade.age_seconds >= POSITION_LAG_SECONDS:
+                return net
+            await asyncio.sleep(0.5)
+
+    @staticmethod
+    def _opens_position(trade: WhaleTrade, behind: float | None) -> bool:
+        """Whether a buy mostly added to a position, rather than closing one in the other outcome."""
+        return behind is not None and behind >= 0.5 * trade.shares
+
+    @staticmethod
+    def _net(held: dict[str, dict], outcome: str) -> float:
+        """Equal shares of both outcomes cancel out: together they always pay $1."""
+        return sum(float(p["current_size"]) * (1 if o == outcome else -1) for o, p in held.items())
+
+    async def _holdings(self, wallet: str, condition: str, **params) -> dict[str, dict]:
+        """The wallet's positions in a market, by outcome."""
+        async with httpx.AsyncClient(timeout=10) as client:
+            resp = await client.get(POSITIONS_URL, params={
+                "user": wallet, "condition": condition, "_cb": str(time.time_ns()), **params})
+        resp.raise_for_status()
+        return {p["outcome"]: p for p in resp.json()["data"]}
+
+    async def _converted(self, whale: dict, event_id: str) -> float:
+        async with httpx.AsyncClient(timeout=10) as client:
+            resp = await client.get(ACTIVITY_URL, params={
+                "user": whale["wallet"], "event_id": event_id, "type": "CONVERSION", "start": whale["since"],
+                "limit": 500, "_cb": str(time.time_ns())})
+        resp.raise_for_status()
+        return sum(float(a["size"]) for a in resp.json()["data"])
 
     async def _quote_problem(self, trade: WhaleTrade, market: Market, whale_price: float) -> str | None:
         """Why Kalshi's price says not to copy, if it does.
@@ -839,18 +868,6 @@ class PolymarketTracker:
 
             if self._stale:
                 _console.print(f"  [dim][poly] skipped {self._stale} trades older than {MAX_TRADE_AGE_SECONDS}s[/dim]")
-
-            # --- EXIT CHECK 2: Price target reached ---
-            price_exits = self._check_exit_price_target()
-            for pos in price_exits:
-                self.stats["exits_price_target"] += 1
-                self._emit_exit_signal(pos, "price_target")
-
-            # Show open positions count
-            if self.open_positions:
-                _console.print(
-                    f"  [dim][poly] {len(self.open_positions)} open positions[/dim]"
-                )
 
             await asyncio.sleep(POLL_INTERVAL)
 

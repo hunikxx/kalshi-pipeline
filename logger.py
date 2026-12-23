@@ -84,6 +84,30 @@ def init_db():
             created_at TEXT NOT NULL DEFAULT (datetime('now'))
         );
 
+        CREATE TABLE IF NOT EXISTS positions (
+            ticker TEXT NOT NULL,
+            dry_run INTEGER NOT NULL,
+            question TEXT NOT NULL,
+            side TEXT NOT NULL,
+            count REAL NOT NULL,
+            entry_price REAL NOT NULL,
+            whales TEXT NOT NULL,
+            filled_at REAL NOT NULL,
+            exit_reason TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (ticker, dry_run)
+        );
+
+        CREATE TABLE IF NOT EXISTS pending_orders (
+            client_order_id TEXT PRIMARY KEY,
+            ticker TEXT NOT NULL,
+            question TEXT NOT NULL,
+            side TEXT NOT NULL,
+            count REAL NOT NULL,
+            is_exit INTEGER NOT NULL,
+            whale TEXT NOT NULL,
+            sent_at REAL NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS calibration (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             trade_id INTEGER REFERENCES trades(id),
@@ -140,8 +164,11 @@ def log_trade(
     classification_latency_ms: int | None = None,
     total_latency_ms: int | None = None,
     detail: str = "",
+    conn: sqlite3.Connection | None = None,
 ) -> int:
-    conn = _conn()
+    """Pass conn to make this part of a larger change, which the caller then commits."""
+    own = conn is None
+    conn = conn or _conn()
     cur = conn.execute(
         """INSERT INTO trades
            (market_id, market_question, claude_score, market_price, edge,
@@ -155,8 +182,9 @@ def log_trade(
          news_latency_ms, classification_latency_ms, total_latency_ms, detail),
     )
     trade_id = cur.lastrowid
-    conn.commit()
-    conn.close()
+    if own:
+        conn.commit()
+        conn.close()
     return trade_id
 
 
@@ -277,13 +305,14 @@ def log_run_end(run_id: int, markets_scanned: int, signals_found: int, trades_pl
 
 
 def get_daily_pnl() -> float:
+    """Money spent on buys today, as a negative number. Sales neither add to it nor offset it."""
     conn = _conn()
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     row = conn.execute(
         """SELECT COALESCE(SUM(
                CASE WHEN status IN ('filled','executed','partial','unknown') THEN -amount_usd ELSE 0 END
            ), 0) as spent
-           FROM trades WHERE created_at LIKE ?""",
+           FROM trades WHERE created_at LIKE ? AND COALESCE(classification, '') != 'exit'""",
         (f"{today}%",),
     ).fetchone()
     conn.close()
@@ -339,44 +368,47 @@ def get_portfolio_pnl() -> dict:
         from kalshi_auth import sign_request
         from urllib.parse import urlparse
 
-        # Get balance
-        bal_endpoint = "/portfolio/balance"
-        bal_path = urlparse(f"{config.KALSHI_HOST}{bal_endpoint}").path
-        bal_headers = sign_request("GET", bal_path)
-        bal_resp = httpx.get(f"{config.KALSHI_HOST}{bal_endpoint}", headers=bal_headers, timeout=10)
-        bal_resp.raise_for_status()
-        balance = bal_resp.json()
+        def get(endpoint: str, **params) -> dict:
+            headers = sign_request("GET", urlparse(f"{config.KALSHI_HOST}{endpoint}").path)
+            resp = httpx.get(f"{config.KALSHI_HOST}{endpoint}", headers=headers, params=params, timeout=10)
+            resp.raise_for_status()
+            return resp.json()
 
+        def get_positions(endpoint: str, **params) -> dict[str, dict]:
+            found = {}
+            while True:
+                page = get(endpoint, limit=1000, **params)
+                found.update({p["ticker"]: p for p in page.get("market_positions") or []})
+                if not page.get("cursor"):
+                    return found
+                params["cursor"] = page["cursor"]
+
+        balance = get("/portfolio/balance")
         available = float(balance.get("balance", 0)) / 100.0  # cents to dollars
         payout = float(balance.get("payout", 0)) / 100.0
 
-        # Get positions
-        pos_endpoint = "/portfolio/positions"
-        pos_path = urlparse(f"{config.KALSHI_HOST}{pos_endpoint}").path
-        pos_headers = sign_request("GET", pos_path)
-        pos_resp = httpx.get(f"{config.KALSHI_HOST}{pos_endpoint}", headers=pos_headers, timeout=10)
-        pos_resp.raise_for_status()
-
-        positions = pos_resp.json().get("market_positions", [])
+        # Settled markets are listed separately, and the older ones only in the archive
+        positions = {
+            **get_positions("/historical/positions"),
+            **get_positions("/portfolio/positions", settlement_status="settled"),
+            **get_positions("/portfolio/positions"),
+        }.values()
         total_invested = 0.0
-        total_market_value = 0.0
+        total_market_value = float(balance.get("portfolio_value_dollars") or 0)
         total_realized = 0.0
         total_fees = 0.0
         open_positions = 0
 
         for p in positions:
-            cost = abs(float(p.get("total_traded", 0) or 0)) / 100.0
-            market_exposure = float(p.get("market_exposure", 0) or 0) / 100.0
-            fees = float(p.get("fees_paid", 0) or 0) / 100.0
-            realized = float(p.get("realized_pnl", 0) or 0) / 100.0
+            fees = float(p.get("fees_paid_dollars") or 0)
+            realized = float(p.get("realized_pnl_dollars") or 0)
 
             total_realized += realized
             total_fees += fees
 
-            if abs(market_exposure) > 0:
+            if float(p.get("position_fp") or 0):
                 open_positions += 1
-                total_invested += cost
-                total_market_value += abs(market_exposure)
+                total_invested += float(p.get("market_exposure_dollars") or 0)  # cost of what's still held
 
         total_balance = available + total_market_value
 
@@ -387,7 +419,7 @@ def get_portfolio_pnl() -> dict:
             "total_invested": total_invested,
             "total_market_value": total_market_value,
             "unrealized_pnl": total_market_value - total_invested,
-            "realized_pnl": total_realized,
+            "realized_pnl": total_realized - total_fees,  # Kalshi's figure is before fees
             "total_fees": total_fees,
             "total_balance": total_balance,
         }

@@ -18,7 +18,7 @@ Polymarket Public API (5s polling)
         ↓ keyword match to Kalshi market (45%+ Jaccard)
         ↓ auto-trade on Kalshi
 
-Both → SQLite log → live dashboard (P/L from Kalshi API) → exit on whale reversal or +25¢ price target
+Both → SQLite log → live dashboard (P/L from Kalshi API) → exit on whale reversal or +69% price target
 ```
 
 ## Version History
@@ -74,9 +74,9 @@ V4 relied on news classification with Claude. V5 pivots to a pure whale-followin
 - Sports markets require $25K+ whale (higher noise threshold)
 
 **Exit strategy:**
-- Whale reversal: same wallet flips to opposite side → sell
-- Price target: +25¢ move in our favor → sell
-- Startup holdings check: auto-sell positions above threshold on restart
+- Whale reversal: the wallet we copied flips to the opposite side, or sells most of its position → sell
+- Price target: best bid 69% above what we paid → sell
+- Positions are saved, so a restart picks up where it left off
 
 **Live dashboard:**
 - Real-time P/L from Kalshi portfolio API (cached 30s)
@@ -228,9 +228,11 @@ Bet amount ($1–$25) is calculated from multiple factors:
 Orders try at whale price +1¢. If not filled in 10s, bumps to +2¢, then +3¢. Auto-cancels after all attempts. Dry-run by default. Safety: $25 max bet, $100 daily limit. 5-minute cooldown per market.
 
 ### 7. Exit Strategy
-- **Whale reversal**: same Polymarket wallet flips to opposite side → sell
-- **Price target**: +25¢ move in our favor → sell
-- **Startup check**: scans existing holdings on restart, sells any above threshold
+- **Whale reversal**: the Polymarket wallet we copied flips to the opposite side → sell. A followed wallet's sale only counts once it has sold most of its position, and never opens a bet. Buying the other outcome counts as a sale too, unless it goes well past what the wallet held
+- **Whale left**: every 60s the bot checks that each copied wallet still holds at least half of the most it has held since we copied it (its shares minus those of the other outcome) → otherwise sell. Redeeming a decided market isn't selling
+- **Price target**: best bid 69% above what we paid → sell. Contracts bought above about $0.59 can't reach it and are held to settlement
+- **Tracking**: positions are recorded when an order fills and saved in `trades.db`, so they survive restarts. A sale that doesn't fill is retried. Contracts you bought by hand are never sold
+- Exits always go through, even after the daily limit is used up
 
 ---
 
@@ -240,13 +242,13 @@ Orders try at whale price +1¢. If not filled in 10s, bumps to +2¢, then +3¢. 
 |---|---|---|
 | `DRY_RUN` | `true` | Set to `false` for live trading |
 | `MAX_BET_USD` | `25` | Maximum single bet |
-| `DAILY_LOSS_LIMIT_USD` | `100` | Pipeline halts if breached |
+| `DAILY_LOSS_LIMIT_USD` | `100` | Most the bot spends on buys per day (UTC). Sales don't count and are never blocked |
 | `KALSHI_WHALE_USD` | `15000` | Kalshi trade size to auto-trade ($25K sports) |
 | `POLY_WHALE_USD` | `20000` | Polymarket trade size to track |
 | `POLY_SCORE_MIN` | `30` | Minimum Polymarket whale score to trade |
 | `POLY_MATCH_PCT` | `45%` | Keyword match threshold for cross-platform |
 | `PRICE_FILTER` | `$0.05–$0.85` | Only trade contracts in this range |
-| `PRICE_TARGET` | `$0.25` | Sell when up 25¢ per contract |
+| `TAKE_PROFIT_PCT` | `69%` | Sell when the bid is this far above what was paid (`positions.py`) |
 
 ---
 
@@ -256,9 +258,9 @@ Orders try at whale price +1¢. If not filled in 10s, bumps to +2¢, then +3¢. 
 - $25 max single bet, $100 daily limit
 - Price filter: only trade contracts $0.05–$0.85
 - Duplicate trade prevention — 5-minute cooldown per market
-- Exit strategy — whale reversal + price target (+8¢)
+- Exit strategy — whale reversal + price target (+69%)
 - Trade deduplication by trade_id (WebSocket) and tx_hash (Polymarket)
-- Wallet addresses SHA-256 hashed, never stored in plaintext
+- Wallet addresses are hashed in memory; `wallet_stats.json` and `trades.db` store them in full, on this computer only
 - All API keys in `.env`, never committed
 - Zero LLM cost — no Claude API calls in V5
 

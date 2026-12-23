@@ -20,10 +20,10 @@ from rich.panel import Panel
 import config
 import logger
 from scraper import scrape_all
-from markets import Market, fetch_active_markets, filter_by_categories
+from markets import Market, fetch_active_markets, fetch_quotes, filter_by_categories
 from scorer import score_market, filter_news_for_market
 from edge import detect_edge, detect_edge_v4, Signal
-from executor import execute_trade, execute_trade_async
+from executor import execute_trade, execute_trade_async, held_positions, settle_unknown
 from news_stream import NewsAggregator, NewsEvent
 from market_watcher import MarketWatcher
 from matcher import match_news_to_markets, match_news_to_markets_broad
@@ -31,10 +31,23 @@ from classifier import classify_async
 from polymarket_tracker import PolymarketTracker
 from telegram_notifier import send_text
 import edgar_shadow
+import positions
 import sports
 
 console = Console()
 log = logging.getLogger(__name__)
+
+EXIT_CHECK_SECONDS = 10
+WHALE_CHECK_SECONDS = 60        # how often to check that copied wallets are still in
+RECONCILE_SECONDS = 60          # how often to compare tracked positions with Kalshi's
+EXIT_RETRY_SECONDS = 30         # doubles after each failed exit...
+EXIT_RETRY_MAX_SECONDS = 300   # ...up to this
+
+
+def _target_label(pos: positions.Position) -> str:
+    if pos.target >= 1:
+        return f"settlement (+{positions.TAKE_PROFIT_PCT:.0%} would be over $1)"
+    return f"{pos.target:.2f} (+{positions.TAKE_PROFIT_PCT:.0%})"
 
 
 # ============================================================
@@ -59,6 +72,10 @@ class PipelineV4:
         # Open positions for exit strategy
         self._open_positions: OrderedDict[str, Signal] = OrderedDict()  # market_id → Signal
         self._max_open = 500
+        self._exiting: set[str] = set()  # tickers with an exit order on its way
+        # (ticker, whether it's a take-profit) → (not before, wait after the next failure)
+        self._exit_retry: dict[tuple[str, bool], tuple[float, float]] = {}
+        self._reconciled_at = 0.0
         self.stats = {
             "news_processed": 0,
             "markets_matched": 0,
@@ -85,8 +102,7 @@ class PipelineV4:
         if not config.DRY_RUN:
             self._warn_unfunded_shards()
 
-        # Check existing holdings for positions above sell threshold
-        await self._check_holdings_on_startup()
+        await self._show_holdings()
 
         try:
             await asyncio.gather(
@@ -98,6 +114,8 @@ class PipelineV4:
                 self._supervise("followed wallets", self.poly_tracker.watch_followed),  # their trades, from the chain
                 self._supervise("SEC filings shadow test", lambda: edgar_shadow.run(self.poly_tracker.index)),  # logs only
                 self._supervise("order executor", self._execute_signals),
+                self._supervise("position exits", self._manage_positions),            # take-profit, exit retries
+                self._supervise("copied wallets", self._watch_whales),                # exit when they've sold out
                 self._supervise("status printer", self._status_printer),
             )
         except asyncio.CancelledError:
@@ -391,106 +409,111 @@ class PipelineV4:
             total_latency_ms=event.latency_ms + new_cls.latency_ms,
         )
 
-    async def _check_holdings_on_startup(self):
-        """Check existing Kalshi holdings and sell any above profit threshold."""
-        if config.DRY_RUN:
+    async def _show_holdings(self):
+        """List what the bot still holds from earlier runs. _manage_positions then sells what's above target."""
+        held = {}
+        if not config.DRY_RUN:
+            try:
+                held = await asyncio.get_event_loop().run_in_executor(None, held_positions)
+                self._report_gone(positions.reconcile(held))
+            except Exception as e:
+                console.print(f"  [yellow]Couldn't check Kalshi positions: {escape(str(e))}[/yellow]")
+        open_ = positions.all_open()
+        for pos in open_:
+            console.print(
+                f"  [bright_cyan]Holding[/bright_cyan] {pos.count:g} {pos.side} @{pos.entry_price:.2f} "
+                f"\"{escape(pos.question[:50])}\" — sells at {_target_label(pos)}"
+            )
+        others = set(held) - {p.ticker for p in open_}
+        if others:
+            console.print(f"  [dim]{len(others)} other Kalshi positions weren't bought by the bot and are left alone[/dim]")
+
+    async def _manage_positions(self):
+        """Sell at the take-profit target, and keep retrying exits that haven't filled."""
+        while True:
+            await self._check_positions()
+            await asyncio.sleep(EXIT_CHECK_SECONDS)
+
+    async def _watch_whales(self):
+        while True:
+            try:
+                await self.poly_tracker.check_whales_left()
+            except Exception as e:
+                log.warning(f"couldn't check copied wallets: {type(e).__name__}: {e}")
+            await asyncio.sleep(WHALE_CHECK_SECONDS)
+
+    async def _check_positions(self):
+        loop = asyncio.get_event_loop()
+        if not config.DRY_RUN and positions.pending():
+            for line in await loop.run_in_executor(None, settle_unknown):
+                console.print(f"  [bright_cyan]Lost order found[/bright_cyan] {escape(line)}")
+
+        open_ = positions.all_open()
+        self._exit_retry = {k: v for k, v in self._exit_retry.items() if k[0] in {p.ticker for p in open_}}
+        if not open_:
             return
+        # Wanted exits first: they don't depend on the price
+        for pos in open_:
+            if pos.exit_reason:
+                self._queue_exit(pos, pos.exit_reason)
 
         try:
-            import httpx
-            from urllib.parse import urlparse
-            from kalshi_auth import sign_request
-            from datetime import datetime, timezone
-
-            endpoint = "/portfolio/positions"
-            path = urlparse(f"{config.KALSHI_HOST}{endpoint}").path
-            headers = sign_request("GET", path)
-            resp = await asyncio.get_event_loop().run_in_executor(
-                None,
-                lambda: httpx.get(f"{config.KALSHI_HOST}{endpoint}", headers=headers, timeout=10)
-            )
-            resp.raise_for_status()
-
-            positions = resp.json().get("market_positions", [])
-            if not positions:
-                console.print(f"  [dim]No existing holdings to check[/dim]")
-                return
-
-            sell_pct = self.poly_tracker._price_target_pct
-            console.print(f"  [bright_cyan]Checking {len(positions)} holdings (sell threshold: +{sell_pct:.0%} of entry)...[/bright_cyan]")
-
-            for pos in positions:
-                ticker = pos.get("ticker", "")
-                quantity = pos.get("total_traded", 0)
-                if quantity <= 0:
-                    continue
-
-                # Get current market price
-                market_resp = await asyncio.get_event_loop().run_in_executor(
-                    None,
-                    lambda t=ticker: httpx.get(
-                        f"{config.KALSHI_HOST}/markets/{t}",
-                        headers=sign_request("GET", f"/trade-api/v2/markets/{t}"),
-                        timeout=10,
-                    )
-                )
-                if market_resp.status_code != 200:
-                    continue
-
-                market_data = market_resp.json().get("market", {})
-                current_price = float(market_data.get("last_price_dollars", 0) or 0)
-
-                # Check resting_orders_count or position details
-                position_side = "yes" if pos.get("market_exposure", 0) > 0 else "no"
-                avg_price = float(pos.get("realized_pnl", 0) or 0)  # approximate
-
-                # If we have position data with fees_paid, estimate entry
-                fees = float(pos.get("fees_paid", 0) or 0)
-                total_cost = float(pos.get("total_traded", 0) or 0)
-
-                ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
-                title = market_data.get("title", ticker)[:40]
-
-                # Simple check: if current price is high enough, sell
-                if current_price >= (1.0 - sell_threshold):
-                    console.print(
-                        f"  [{ts}] [bright_green]STARTUP SELL[/bright_green] "
-                        f"{ticker} current: ${current_price:.2f} "
-                        f"above threshold — queuing sell"
-                    )
-
-                    from markets import Market
-                    m = Market(
-                        condition_id=ticker,
-                        question=title,
-                        category="",
-                        yes_price=current_price,
-                        no_price=1.0 - current_price,
-                        volume=0,
-                        end_date="",
-                        active=True,
-                        tokens=[],
-                    )
-
-                    signal = Signal(
-                        market=m,
-                        claude_score=0,
-                        market_price=current_price,
-                        edge=0,
-                        side="YES",
-                        bet_amount=0,  # sell all
-                        reasoning=f"EXIT: startup_check — price ${current_price:.2f} above threshold",
-                        is_exit=True,
-                        headlines=f"Startup exit: {title}",
-                        news_source="startup",
-                        classification="exit",
-                    )
-                    await self.signal_queue.put(signal)
-
-            console.print(f"  [dim]Holdings check complete[/dim]")
-
+            if not config.DRY_RUN and time.time() - self._reconciled_at > RECONCILE_SECONDS:
+                self._report_gone(positions.reconcile(await loop.run_in_executor(None, held_positions)))
+                self._reconciled_at = time.time()
+            quotes = await loop.run_in_executor(None, fetch_quotes, [p.ticker for p in open_])
         except Exception as e:
-            console.print(f"  [yellow]Holdings check error: {e}[/yellow]")
+            console.print(f"  [yellow]Couldn't check positions, retrying: {type(e).__name__}: {escape(str(e))}[/yellow]")
+            return
+
+        for pos in positions.all_open():
+            quote = quotes.get(pos.ticker)
+            if not quote:
+                continue
+            if quote.get("result"):
+                positions.remove(pos.ticker)
+                console.print(
+                    f"  [bright_cyan]SETTLED {quote['result'].upper()}[/bright_cyan] "
+                    f"{pos.count:g} {pos.side} @{pos.entry_price:.2f} \"{escape(pos.question[:50])}\""
+                )
+                continue
+            bid = float(quote.get("yes_bid_dollars" if pos.side == "YES" else "no_bid_dollars") or 0)
+            # Kalshi shows a $1.00 "bid" on markets nobody has traded
+            if pos.target <= bid < 1:
+                self._queue_exit(pos, f"+{positions.TAKE_PROFIT_PCT:.0%} target", bid, floor=pos.target)
+
+    def _queue_exit(self, pos: positions.Position, reason: str, bid: float = 0.0, floor: float = 0.0):
+        """Queue the sale of a position, unless one is on its way or has just failed."""
+        if pos.ticker in self._exiting or time.time() < self._exit_retry.get((pos.ticker, floor > 0), (0, 0))[0]:
+            return
+        self._exiting.add(pos.ticker)
+        self.stats["exits_triggered"] += 1
+        price = bid or pos.entry_price
+        self.signal_queue.put_nowait(Signal(
+            market=Market(
+                condition_id=pos.ticker, question=pos.question, category="", yes_price=price, no_price=1 - price,
+                volume=0, end_date="", active=True, tokens=[],
+            ),
+            claude_score=0,
+            market_price=price,
+            edge=0.0,
+            side=pos.side,
+            bet_amount=round(pos.count * price, 2),
+            reasoning=f"EXIT: {reason} on {pos.question[:40]}",
+            is_exit=True,
+            limit_price=floor,
+            headlines=f"Exit: {reason}",
+            news_source="polymarket" if pos.whales else "flow",
+            classification="exit",
+        ))
+
+    @staticmethod
+    def _report_gone(changed: list[positions.Position]):
+        for pos in changed:
+            console.print(
+                f"  [dim]Kalshi shows fewer than the {pos.count:g} {pos.side} tracked on "
+                f"\"{escape(pos.question[:50])}\" (settled, or sold by hand); updated[/dim]"
+            )
 
     async def _refresh_index(self):
         index = self.poly_tracker.index
@@ -519,7 +542,12 @@ class PipelineV4:
             return
         while True:
             sig = await poly_q.get()
-            if sig.get("type") not in ("poly_whale", "poly_exit"):
+            if sig.get("type") == "poly_exit":
+                pos = positions.get(sig["ticker"])
+                if pos and pos.exit_reason:
+                    self._queue_exit(pos, pos.exit_reason)
+                continue
+            if sig.get("type") != "poly_whale":
                 continue
 
             market = sig["market"]
@@ -528,78 +556,48 @@ class PipelineV4:
             size = sig["size"]
             pattern = sig.get("pattern", "")
             wallet = sig.get("wallet_name", "?")
-            is_exit = sig.get("type") == "poly_exit"
 
-            if is_exit:
-                # Exit: sell at entry size
-                bet_amount = size  # size is bet_amount for exits
-                edge = 0.0
+            # Buy: scale bet by score, then apply wallet multiplier
+            # Sports markets capped at MAX_BET_SPORTS_USD (the tracker already skips them)
+            max_bet = config.MAX_BET_SPORTS_USD if sports.kalshi_is_sports(
+                market.condition_id, market.legs
+            ) else config.MAX_BET_USD
+            bet_frac = min((score - 30) / 70.0, 1.0)
+            wallet_mult = sig.get("wallet_multiplier", 1.0)
+            bet_amount = round(max(1.0, min(max_bet, max_bet * bet_frac * wallet_mult)), 2)
+            edge = min(score / 100.0 * 0.3, 0.30)
 
-                signal = Signal(
-                    market=market,
-                    claude_score=0,
-                    market_price=market.yes_price,
-                    edge=edge,
-                    side=side,
-                    bet_amount=bet_amount,
-                    reasoning=f"EXIT: {pattern} on {market.question[:40]}",
-                    is_exit=True,
-                    headlines=f"Exit: {pattern}",
-                    news_source="polymarket",
-                    classification="exit",
-                    materiality=0,
-                )
+            wr = sig.get("wallet_win_rate", -1)
+            wt = sig.get("wallet_tier", "unknown")
+            wr_label = f" WR:{wr:.0f}%({wt})" if wr >= 0 else ""
+            fade_label = " [FADE]" if sig.get("wallet_multiplier", 1.0) != wallet_mult else ""
 
-                self.stats["signals_found"] += 1
-                self.stats["exits_triggered"] += 1
-                await self.signal_queue.put(signal)
+            signal = Signal(
+                market=market,
+                claude_score=edge,
+                market_price=market.yes_price,
+                edge=edge,
+                side=side,
+                bet_amount=bet_amount,
+                reasoning=f"POLY WHALE: ${size:,.0f} {side} by {wallet} (score:{score}, {pattern or 'new'}{wr_label}{fade_label})",
+                headlines=f"Polymarket whale: {side} ${size:,.0f} @{sig.get('poly_price', 0):.2f}",
+                news_source="polymarket",
+                classification=f"poly_{side.lower()}",
+                materiality=score / 100.0,
+                limit_price=sig.get("limit_price", 0.0),
+                whale=sig.get("whale"),
+            )
 
-                console.print(
-                    f"  [bright_red]EXIT {pattern.upper()}[/bright_red] "
-                    f"SELL {side} ${bet_amount:.2f} "
-                    f"on \"{market.question[:40]}...\""
-                )
-            else:
-                # Buy: scale bet by score, then apply wallet multiplier
-                # Sports markets capped at MAX_BET_SPORTS_USD (the tracker already skips them)
-                max_bet = config.MAX_BET_SPORTS_USD if sports.kalshi_is_sports(
-                    market.condition_id, market.legs
-                ) else config.MAX_BET_USD
-                bet_frac = min((score - 30) / 70.0, 1.0)
-                wallet_mult = sig.get("wallet_multiplier", 1.0)
-                bet_amount = round(max(1.0, min(max_bet, max_bet * bet_frac * wallet_mult)), 2)
-                edge = min(score / 100.0 * 0.3, 0.30)
+            self.stats["signals_found"] += 1
+            await self.signal_queue.put(signal)
 
-                wr = sig.get("wallet_win_rate", -1)
-                wt = sig.get("wallet_tier", "unknown")
-                wr_label = f" WR:{wr:.0f}%({wt})" if wr >= 0 else ""
-                fade_label = " [FADE]" if sig.get("wallet_multiplier", 1.0) != wallet_mult else ""
-
-                signal = Signal(
-                    market=market,
-                    claude_score=edge,
-                    market_price=market.yes_price,
-                    edge=edge,
-                    side=side,
-                    bet_amount=bet_amount,
-                    reasoning=f"POLY WHALE: ${size:,.0f} {side} by {wallet} (score:{score}, {pattern or 'new'}{wr_label}{fade_label})",
-                    headlines=f"Polymarket whale: {side} ${size:,.0f} @{sig.get('poly_price', 0):.2f}",
-                    news_source="polymarket",
-                    classification=f"poly_{side.lower()}",
-                    materiality=score / 100.0,
-                    limit_price=sig.get("limit_price", 0.0),
-                )
-
-                self.stats["signals_found"] += 1
-                await self.signal_queue.put(signal)
-
-                mult_str = f" ×{wallet_mult:.1f}" if wallet_mult != 1.0 else ""
-                console.print(
-                    f"  [bright_magenta]POLY→KALSHI[/bright_magenta] "
-                    f"{side} ${bet_amount} edge:{edge:.1%} "
-                    f"whale:{wallet} ${size:,.0f} score:{score}{wr_label}{mult_str} "
-                    f"→ \"{market.question[:40]}...\""
-                )
+            mult_str = f" ×{wallet_mult:.1f}" if wallet_mult != 1.0 else ""
+            console.print(
+                f"  [bright_magenta]POLY→KALSHI[/bright_magenta] "
+                f"{side} ${bet_amount} edge:{edge:.1%} "
+                f"whale:{wallet} ${size:,.0f} score:{score}{wr_label}{mult_str} "
+                f"→ \"{market.question[:40]}...\""
+            )
 
     async def _process_flow_signals(self):
         """Convert whale/flow alerts from market watcher into trade signals."""
@@ -669,23 +667,6 @@ class PipelineV4:
             self.stats["signals_found"] += 1
             await self.signal_queue.put(signal)
 
-            # Track position for exit strategy (reuse poly tracker's exit check)
-            from polymarket_tracker import OpenPosition
-            import time as _time
-            pos = OpenPosition(
-                kalshi_ticker=market.condition_id,
-                kalshi_market=market,
-                poly_condition_id="",
-                side=side,
-                entry_price=price if side == "YES" else 1.0 - price,  # YES leg, as the take-profit check expects
-                bet_amount=bet_amount,
-                entry_time=_time.time(),
-                entry_wallet="kalshi_flow",
-                entry_score=int(oi_ratio * 100),
-                poly_title=market.question,
-            )
-            self.poly_tracker.open_positions[market.condition_id] = pos
-
             boosts = []
             if price_mult > 1.1:
                 boosts.append(f"price:{price_mult:.1f}x")
@@ -704,10 +685,24 @@ class PipelineV4:
         """Execute trades from the signal queue."""
         while True:
             signal: Signal = await self.signal_queue.get()
-            result = await execute_trade_async(signal)
+            ticker = signal.market.condition_id
+            try:
+                result = await execute_trade_async(signal)
+            finally:
+                if signal.is_exit:
+                    self._exiting.discard(ticker)
             self.stats["trades_executed"] += 1
 
             status = result["status"]
+            if signal.is_exit:
+                kind = (ticker, signal.limit_price > 0)
+                if status in ("filled", "partial", "dry_run"):
+                    self._exit_retry.pop(kind, None)
+                else:
+                    not_before, wait = self._exit_retry.get(kind, (0, EXIT_RETRY_SECONDS))
+                    if time.time() - not_before > wait:
+                        wait = EXIT_RETRY_SECONDS  # the last failure was a while ago
+                    self._exit_retry[kind] = (time.time() + wait, min(wait * 2, EXIT_RETRY_MAX_SECONDS))
             side = result["side"]
             is_exit = signal.is_exit
             src = signal.news_source or "—"
@@ -797,6 +792,9 @@ def run_pipeline(
 
     mode = "[yellow]DRY RUN[/yellow]" if config.DRY_RUN else "[red bold]LIVE[/red bold]"
     console.print(Panel(f"Pipeline V1 Run #{run_id}  |  Mode: {mode}", style="cyan"))
+    if not config.DRY_RUN:
+        for line in settle_unknown():
+            console.print(f"   Lost order found: {escape(line)}")
 
     # Step 1: Scrape News
     console.print("\n[bold]1. Scraping news...[/bold]")

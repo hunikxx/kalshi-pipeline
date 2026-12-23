@@ -97,8 +97,10 @@ class MarketWatcher:
             all_markets = await asyncio.get_event_loop().run_in_executor(
                 None, lambda: fetch_active_markets(limit=1000)
             )
-            self.all_markets = all_markets
-            self.tracked_markets = all_markets
+            if len(all_markets) < len(self.all_markets) / 2:
+                raise RuntimeError(f"only {len(all_markets)} markets came back, keeping the last {len(self.all_markets)}")
+            self.all_markets[:] = all_markets  # in place: the Polymarket tracker shares this list
+            self.tracked_markets = self.all_markets
 
             # Build lookup by ticker
             self._market_lookup = {m.condition_id: m for m in all_markets}

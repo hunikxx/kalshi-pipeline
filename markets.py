@@ -200,6 +200,19 @@ def fetch_market_by_ticker(ticker: str) -> Market | None:
     )
 
 
+def fetch_quotes(tickers: list[str]) -> dict[str, dict]:
+    """Current market data (bids, result) by ticker."""
+    found = {}
+    for extra in ({}, {"mve_filter": "only"}):  # open combos are only listed when asked for
+        missing = [t for t in tickers if t not in found]
+        for i in range(0, len(missing), 50):
+            resp = httpx.get(f"{config.KALSHI_HOST}/markets", timeout=10,
+                             params={"tickers": ",".join(missing[i:i + 50]), "limit": 1000, **extra})
+            resp.raise_for_status()
+            found.update({m["ticker"]: m for m in resp.json().get("markets") or []})
+    return found
+
+
 def fetch_orderbook(ticker: str) -> dict:
     """Fetch order book for a market. Returns {yes: [[price, size], ...], no: [...]}."""
     endpoint = f"/markets/{ticker}/orderbook"
