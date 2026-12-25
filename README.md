@@ -180,6 +180,16 @@ python cli.py backtest
 python cli.py backtest --limit 50 --category ai
 ```
 
+### Tests
+
+```bash
+python tests/run.py                       # about a minute, from made-up and recorded data; no keys needed
+python tests/run.py check_service         # just one
+python tests/run.py --live                # against the real Kalshi and Polymarket feeds; needs the keys in .env
+```
+
+The tests can't send orders or Telegram messages, and use their own temporary database. `check_service` needs a Mac.
+
 ### All Commands
 
 | Command | What it does |
