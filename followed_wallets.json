@@ -1,7 +1,7 @@
 {
   "_description": "Polymarket wallets to copy. Every non-sports trade of $100+ is watched on-chain and copied when Kalshi has exactly the same bet. Give an address: wallets listed by name alone are only seen in the $5K+ feed. Sports are never copied, only alerted from $1,000.",
   "wallets": [
-    {"name": "denizz",                   "address": null,                                         "pnl": 954895,  "volume": 2530146},
+    {"name": "denizz",                   "address": "0xbaa2bcb5439e985ce4ccf815b4700027d1b92c73", "pnl": 954895,  "volume": 2530146},
     {"name": "The Spirit of Ukraine>UMA","address": "0x0c0e270cf879583d6a0142fc817e05b768d0434e", "pnl": 530536,  "volume": 1957354},
     {"name": "Wickier",                  "address": "0x1cc16713196d456f86fa9c7387dd326a7f73b8df", "pnl": 394694,  "volume": 480853},
     {"name": "wan123",                   "address": "0xde7be6d489bce070a959e0cb813128ae659b5f4b", "pnl": 384003,  "volume": 2188561},
@@ -9,7 +9,6 @@
     {"name": "lava-lava",                "address": "0x629bc4a1e53e1d475beb7ea3d388791e96dd995a", "pnl": 359601,  "volume": 121704},
     {"name": "djijaij83jdo4jdlwjflsg",   "address": "0xa4eb52229991c074bc560f825bf2776d77acd010", "pnl": 338421,  "volume": null},
     {"name": "Fernandoinfante",          "address": "0xd7375270e4769d3cc31885773070a5f12d5bbe95", "pnl": 330089,  "volume": 1267389},
-    {"name": "nojnn",                    "address": null,                                         "pnl": 314039,  "volume": 1189924},
     {"name": "alienreal",                "address": "0x72e4daa9b93fd3786f231c3b73c1bdbc4c48740a", "pnl": 296761,  "volume": 1013404},
     {"name": "APRIL26",                  "address": "0xfd66d7ed45d7962ad009e669cdaec9319e38fb6d", "pnl": 293932,  "volume": 646758},
     {"name": "GCottrell93",              "address": "0x94a428cfa4f84b264e01f70d93d02bc96cb36356", "pnl": 264242,  "volume": null},
