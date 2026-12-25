@@ -1,9 +1,10 @@
 """
-Watches wallets' Polymarket trades on Polygon as they settle.
+Watches Polymarket trades on Polygon as they settle: everyone's large ones, and some wallets' at any size.
 
-Every fill emits OrderFilled from one of Polymarket's exchange contracts, with the order's owner as
-an indexed topic. Subscribing to those logs for a few wallets sees each trade about 1s after it
-happens, at any size; Polymarket's own data API runs ~6s behind.
+Every fill emits OrderFilled from one of Polymarket's exchange contracts, with the order's owner and
+the other side as indexed topics. The order that caused a trade gets one log for all of it, with the
+exchange itself as the other side. These logs arrive about half a second after the trade; Polymarket's
+own data API runs ~4s behind, and its live feed leaves out many newer markets.
 """
 from __future__ import annotations
 
@@ -30,6 +31,11 @@ EXCHANGES = [
 ORDER_FILLED = "0xd543adfd945773f1a62f74f0ee55a5e3b9b1a28262980ba90b1a89f2ea84d8ee"
 BLOCK_SECONDS = 2
 BACKFILL_BLOCKS = 30
+SILENCE_SECONDS = 60  # reconnect after hearing nothing for this long; someone trades every second or so
+
+
+def _topic(address: str) -> str:
+    return "0x" + address.lower()[2:].rjust(64, "0")
 
 
 def decode_fill(entry: dict) -> dict:
@@ -49,41 +55,58 @@ def decode_fill(entry: dict) -> dict:
     }
 
 
-async def watch(wallets: list[str], on_fill: Callable[[dict], Awaitable]):
-    """Call on_fill for every new fill by these wallets. Runs forever."""
-    topics = [ORDER_FILLED, None, ["0x" + w.lower()[2:].rjust(64, "0") for w in wallets]]
+async def watch(wallets: list[str], whale_usd: float, on_fill: Callable[[dict], Awaitable]):
+    """Call on_fill for every new fill by these wallets, and for anyone's order that took whale_usd or more. Runs forever."""
+    followed = {w.lower() for w in wallets}
+    topics = [ORDER_FILLED, None, [_topic(w) for w in wallets]]
+    takers = [ORDER_FILLED, None, None, [_topic(e) for e in EXCHANGES]]
     seen: OrderedDict[tuple, None] = OrderedDict()
     tasks: set[asyncio.Task] = set()
 
-    async def handle(entry: dict):
+    async def handle(fill: dict):
         try:
-            await on_fill(decode_fill(entry))
+            await on_fill(fill)
         except Exception:
-            log.exception(f"followed-wallet fill failed: {entry.get('transactionHash')}")
+            log.exception(f"on-chain fill failed: {fill['tx_hash']}")
 
     def deliver(entry: dict):
+        fill = decode_fill(entry)
+        if fill["usd"] < whale_usd and fill["wallet"].lower() not in followed:
+            return
         key = (entry["transactionHash"], entry["logIndex"])
         if entry.get("removed") or key in seen:
             return
         seen[key] = None
         if len(seen) > 5000:
             seen.popitem(last=False)
-        task = asyncio.create_task(handle(entry))
+        task = asyncio.create_task(handle(fill))
         tasks.add(task)
         task.add_done_callback(tasks.discard)
 
     async def listen(url: str):
         backoff, reconnecting = 1, False
+
+        async def close_if_silent(ws):
+            # not wait_for() around each read: before Python 3.12 that can ignore being cancelled
+            while time.time() - heard_at <= SILENCE_SECONDS:
+                await asyncio.sleep(1)
+            await ws.close()
+
         while True:
+            watchdog, heard_at = None, time.time()
             try:
                 async with websockets.connect(url, ping_interval=20, ping_timeout=20, close_timeout=3) as ws:
                     async def send(id_: int, method: str, params: list):
                         await ws.send(json.dumps({"jsonrpc": "2.0", "id": id_, "method": method, "params": params}))
 
-                    await send(1, "eth_subscribe", ["logs", {"address": EXCHANGES, "topics": topics}])
-                    if reconnecting:  # pick up anything missed while disconnected
+                    await send(4, "eth_subscribe", ["logs", {"address": EXCHANGES, "topics": takers}])
+                    if wallets:
+                        await send(1, "eth_subscribe", ["logs", {"address": EXCHANGES, "topics": topics}])
+                    if wallets and reconnecting:  # pick up what they did while disconnected; the poll shows the whales
                         await send(2, "eth_blockNumber", [])
+                    watchdog = asyncio.create_task(close_if_silent(ws))
                     async for raw in ws:
+                        heard_at = time.time()
                         msg = json.loads(raw)
                         if msg.get("error"):
                             raise ConnectionError(msg["error"])
@@ -98,10 +121,14 @@ async def watch(wallets: list[str], on_fill: Callable[[dict], Awaitable]):
                         elif msg.get("id") == 3:
                             for entry in msg["result"]:
                                 deliver(entry)
+                    raise ConnectionError("closed, or silent for too long")
             except asyncio.CancelledError:
                 raise
             except Exception as e:
                 log.warning(f"Polygon node {url} disconnected ({type(e).__name__}: {e}), retrying in {backoff}s")
+            finally:
+                if watchdog:
+                    watchdog.cancel()
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, 60)
 

@@ -5,9 +5,8 @@ import time
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
-import httpx
-
 import config
+import kalshi_http
 from kalshi_auth import auth_headers
 import sports
 from rich.console import Console
@@ -64,7 +63,7 @@ def fetch_active_markets(limit: int = 500) -> list[Market]:
 
         for attempt in range(3):
             try:
-                resp = httpx.get(
+                resp = kalshi_http.get(
                     f"{config.KALSHI_HOST}{endpoint}",
                     params=params,
                     headers=headers,
@@ -163,7 +162,7 @@ def fetch_market_by_ticker(ticker: str) -> Market | None:
     headers = auth_headers("GET", path)
 
     try:
-        resp = httpx.get(
+        resp = kalshi_http.get(
             f"{config.KALSHI_HOST}{endpoint}",
             params={"_cb": str(time.time_ns())},  # skips Kalshi's shared 5s cache
             headers=headers,
@@ -202,13 +201,26 @@ def fetch_market_by_ticker(ticker: str) -> Market | None:
     )
 
 
+def fetch_trades(since: float) -> list[dict]:
+    """Every trade on Kalshi since then, oldest first."""
+    trades, params = [], {"limit": 1000, "min_ts": int(since)}
+    while True:
+        resp = kalshi_http.get(f"{config.KALSHI_HOST}/markets/trades", params=params, timeout=10)
+        resp.raise_for_status()
+        page = resp.json()
+        trades += page["trades"]
+        if not page.get("cursor"):
+            return trades[::-1]
+        params["cursor"] = page["cursor"]
+
+
 def fetch_quotes(tickers: list[str]) -> dict[str, dict]:
     """Current market data (bids, result) by ticker."""
     found = {}
     for extra in ({}, {"mve_filter": "only"}):  # open combos are only listed when asked for
         missing = [t for t in tickers if t not in found]
         for i in range(0, len(missing), 50):
-            resp = httpx.get(f"{config.KALSHI_HOST}/markets", timeout=10,
+            resp = kalshi_http.get(f"{config.KALSHI_HOST}/markets", timeout=10,
                              params={"tickers": ",".join(missing[i:i + 50]), "limit": 1000, **extra})
             resp.raise_for_status()
             found.update({m["ticker"]: m for m in resp.json().get("markets") or []})
@@ -222,7 +234,7 @@ def fetch_orderbook(ticker: str) -> dict:
     headers = auth_headers("GET", path)
 
     try:
-        resp = httpx.get(
+        resp = kalshi_http.get(
             f"{config.KALSHI_HOST}{endpoint}",
             headers=headers,
             timeout=10,

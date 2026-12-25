@@ -12,7 +12,7 @@ Kalshi WebSocket Trade Feed (real-time)
         ↓ try at whale price, bump +1¢/+2¢/+3¢ if not filled, cancel if still unfilled
         ↓ auto-trade on Kalshi
 
-Polymarket Public API (5s polling)
+Polymarket trades from the Polygon chain (0.5s behind), with a 5s poll of its API as backup
         ↓ detect $5K+ whale trades (everything but sports)
         ↓ track wallets — patterns: doubling down, flip, hedge, repeat
         ↓ score 0–100 → threshold 30+ to trade
@@ -49,7 +49,7 @@ V4 relied on news classification with Claude. V5 pivots to a pure whale-followin
 
 **Dual-source whale tracking:**
 - **Kalshi WebSocket**: Real-time trade feed via `trade` channel — every executed trade streamed instantly
-- **Polymarket polling**: Public API polled every 5s for $5K+ trades in every sector but sports
+- **Polymarket on-chain**: $5K+ trades in every sector but sports, read from the Polygon chain about 0.5s after they happen; the public API is polled every 5s behind it
 - **On-the-fly market fetch**: Unknown tickers are fetched from Kalshi API and cached — never misses a whale
 
 **Wallet intelligence (Polymarket):**
@@ -177,7 +177,7 @@ python cli.py backtest --limit 50 --category ai
 | `python cli.py scrape` | Test news scraper |
 | `python cli.py markets` | Browse all active markets |
 | `python cli.py trades` | View trade log |
-| `python cli.py stats` | Performance + latency + calibration stats |
+| `python cli.py stats` | Performance + latency (from a whale's trade to our order) + calibration stats |
 
 ---
 
@@ -187,6 +187,8 @@ python cli.py backtest --limit 50 --category ai
 
 ```
 market_watcher.py      Kalshi WebSocket trade feed + HTTP fallback — real-time whale detection
+chain_watch.py         Polymarket trades from the Polygon chain
+kalshi_http.py         Requests to Kalshi: reads share connections, orders open their own
 polymarket_tracker.py  Polymarket $20K+ whale tracking — wallet profiling, pattern detection
 pipeline.py            Orchestrator — dual whale feeds → signal scoring → auto-trade (asyncio)
 markets.py             Kalshi market loading via /events API + on-the-fly ticker fetch
@@ -208,10 +210,14 @@ cli.py              CLI — watch, run, backtest, calibrate, niche, verify, etc.
 ## How It Actually Works
 
 ### 1. Kalshi Trade Feed
-WebSocket connects to `wss://api.elections.kalshi.com/trade-api/ws/v2` and subscribes to the `trade` channel. Every executed trade on Kalshi streams in real-time. HTTP polling (`/markets/trades`) activates as fallback if WebSocket drops.
+WebSocket connects to `wss://api.elections.kalshi.com/trade-api/ws/v2` and subscribes to the `trade` channel. Every executed trade on Kalshi streams in real-time.
+
+If the connection drops, or delivers nothing for 15 seconds, the bot reconnects. Until it's back, it reads the same trades from `/markets/trades` every 3 seconds, and once more afterwards for what fell in between. Trades it couldn't see for more than 60 seconds, for example while the computer was asleep, are skipped.
 
 ### 2. Polymarket Whale Detection
-Public API polled every 5 seconds for trades $5K+ in every sector but sports, going by each event's own tags. Each trade's wallet address is tracked — the system builds a profile of repeat whales and detects behavioral patterns (doubling down, flipping, hedging).
+Trades of $5K+ are read from the Polygon chain, where Polymarket settles them, through two public nodes (`chain_watch.py`). They arrive about half a second after the trade. The public API is polled every 5 seconds as well: it runs a few seconds behind, but catches anything the nodes miss. Sports are left out, going by each event's own tags.
+
+Each trade's wallet address is tracked — the system builds a profile of repeat whales and detects behavioral patterns (doubling down, flipping, hedging).
 
 ### 3. Kalshi Whale Detection
 Trades $15K+ trigger auto-trade signals ($25K for sports markets). Unknown market tickers are fetched on-the-fly from the Kalshi API and cached. Contracts priced below $0.05 or above $0.85 are filtered out.
@@ -255,6 +261,7 @@ Orders try at whale price +1¢. If not filled in 10s, bumps to +2¢, then +3¢. 
 | `POLY_SCORE_MIN` | `30` | Minimum Polymarket whale score to trade |
 | `MERGE_SECONDS` | `0.05` | How long to wait for the rest of a Kalshi order's trades (`market_watcher.py`) |
 | `REPEAT_SECONDS` | `300` | Kalshi whales in a market aren't copied again for this long (`market_watcher.py`) |
+| `SILENCE_SECONDS` | `15` | Reconnect if Kalshi's live feed delivers nothing for this long (`market_watcher.py`) |
 | `PRICE_FILTER` | `$0.05–$0.85` | Only trade contracts in this range |
 | `TAKE_PROFIT_PCT` | `69%` | Sell when the bid is this far above what was paid (`positions.py`) |
 | `MIN_EXIT_SHARE` | `50%` | When a whale leaves, never sell below this share of the market price (`executor.py`) |
@@ -268,7 +275,7 @@ Orders try at whale price +1¢. If not filled in 10s, bumps to +2¢, then +3¢. 
 - Price filter: only trade contracts $0.05–$0.85
 - Duplicate trade prevention — 5-minute cooldown per market
 - Exit strategy — whale reversal + price target (+69%)
-- Trade deduplication by trade_id (WebSocket) and tx_hash (Polymarket)
+- Trade deduplication by trade_id (Kalshi) and by transaction and wallet (Polymarket)
 - Wallet addresses are hashed in memory; `wallet_stats.json` and `trades.db` store them in full, on this computer only
 - All API keys in `.env`, never committed
 - Zero LLM cost — no Claude API calls in V5

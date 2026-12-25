@@ -12,6 +12,7 @@ from rich.console import Console
 from rich.markup import escape
 
 import config
+import kalshi_http
 import logger
 import positions
 from edge import Signal
@@ -232,7 +233,7 @@ def _place(fields: dict) -> dict:
     headers = _headers("POST", ORDERS_PATH)
     sent = time.time()
     try:
-        resp = httpx.post(f"{config.KALSHI_HOST}{ORDERS_PATH}", headers=headers, json=body, timeout=10)
+        resp = kalshi_http.post(f"{config.KALSHI_HOST}{ORDERS_PATH}", headers=headers, json=body, timeout=10)
         resp.raise_for_status()
         return resp.json()
     except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
@@ -266,7 +267,7 @@ def _lookup_order(ticker: str, client_order_id: str, side: str, since: float) ->
     if time.time() - since > 86400:
         endpoints.append("/historical/orders")  # Kalshi moves finished orders there after a while
     for endpoint in endpoints:
-        resp = httpx.get(f"{config.KALSHI_HOST}{endpoint}", headers=_headers("GET", endpoint),
+        resp = kalshi_http.get(f"{config.KALSHI_HOST}{endpoint}", headers=_headers("GET", endpoint),
                          params={"ticker": ticker, "min_ts": int(since) - 60, "limit": 1000}, timeout=10)
         resp.raise_for_status()
         for o in resp.json()["orders"]:
@@ -296,14 +297,14 @@ def _as_response(o: dict, side: str) -> dict:
 def shard_balances() -> dict[int, float]:
     """Cash on each exchange shard. An API order can only use the shard its market trades on."""
     endpoint = "/portfolio/balance"
-    resp = httpx.get(f"{config.KALSHI_HOST}{endpoint}", headers=_headers("GET", endpoint), timeout=10)
+    resp = kalshi_http.get(f"{config.KALSHI_HOST}{endpoint}", headers=_headers("GET", endpoint), timeout=10)
     resp.raise_for_status()
     return {b["exchange_index"]: float(b.get("balance") or 0) for b in resp.json().get("balance_breakdown") or []}
 
 
 def _position(ticker: str) -> float:
     endpoint = "/portfolio/positions"
-    resp = httpx.get(f"{config.KALSHI_HOST}{endpoint}", headers=_headers("GET", endpoint),
+    resp = kalshi_http.get(f"{config.KALSHI_HOST}{endpoint}", headers=_headers("GET", endpoint),
                      params={"ticker": ticker}, timeout=10)
     resp.raise_for_status()
     return sum(float(p.get("position_fp") or 0)
@@ -315,7 +316,7 @@ def held_positions() -> dict[str, float]:
     endpoint = "/portfolio/positions"
     held, params = {}, {"count_filter": "position", "limit": 1000}
     while True:
-        resp = httpx.get(f"{config.KALSHI_HOST}{endpoint}", headers=_headers("GET", endpoint), params=params, timeout=10)
+        resp = kalshi_http.get(f"{config.KALSHI_HOST}{endpoint}", headers=_headers("GET", endpoint), params=params, timeout=10)
         resp.raise_for_status()
         data = resp.json()
         held.update({p["ticker"]: float(p["position_fp"]) for p in data["market_positions"]})
@@ -325,7 +326,7 @@ def held_positions() -> dict[str, float]:
 
 
 def _orderbook(ticker: str) -> dict:
-    resp = httpx.get(f"{config.KALSHI_HOST}/markets/{ticker}/orderbook", params={"depth": 1}, timeout=10)
+    resp = kalshi_http.get(f"{config.KALSHI_HOST}/markets/{ticker}/orderbook", params={"depth": 1}, timeout=10)
     resp.raise_for_status()
     return resp.json().get("orderbook_fp") or {}
 

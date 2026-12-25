@@ -111,7 +111,7 @@ class PipelineV4:
                 self._supervise("Polymarket tracker", self.poly_tracker.run),         # Polymarket whale tracking → trade on Kalshi
                 self._supervise("Polymarket signals", self._process_poly_signals),    # Polymarket whales → signals
                 self._supervise("Kalshi market index", self._refresh_index),          # exact Kalshi counterparts
-                self._supervise("followed wallets", self.poly_tracker.watch_followed),  # their trades, from the chain
+                self._supervise("chain watcher", self.poly_tracker.watch_chain),      # the same whales seconds sooner, and followed wallets
                 self._supervise("SEC filings shadow test", lambda: edgar_shadow.run(self.poly_tracker.index)),  # logs only
                 self._supervise("order executor", self._execute_signals),
                 self._supervise("position exits", self._manage_positions),            # take-profit, exit retries
@@ -572,6 +572,7 @@ class PipelineV4:
                 classification=f"poly_{side.lower()}",
                 materiality=score / 100.0,
                 limit_price=sig.get("limit_price", 0.0),
+                traded_at=sig["traded_at"],
                 whale=sig.get("whale"),
             )
 
@@ -650,6 +651,7 @@ class PipelineV4:
                 classification=f"flow_{side.lower()}",
                 materiality=min(oi_ratio * 4, 1.0),
                 limit_price=limit_price,
+                traded_at=flow["traded_at"],
             )
 
             self.stats["signals_found"] += 1
@@ -679,6 +681,8 @@ class PipelineV4:
                 if pos and not pos.exit_reason:  # called off while it was queued
                     self._exiting.discard(ticker)
                     continue
+            if signal.traded_at:
+                signal.total_latency_ms = round((time.time() - signal.traded_at) * 1000)
             try:
                 result = await execute_trade_async(signal)
             finally:
@@ -739,6 +743,8 @@ class PipelineV4:
                 f"source: [bold]{src}[/bold] | "
                 f"{signal.reasoning[:60] if signal.reasoning else ''}"
             )
+            if signal.traded_at and (status in logger.ORDERED or status.startswith("error_http_")):
+                console.print(f"    ordered {signal.total_latency_ms / 1000:.1f}s after the whale")
             if result.get("detail"):
                 console.print(f"    {escape(result['detail'][:200])}")
             console.print()
@@ -758,6 +764,7 @@ class PipelineV4:
                 f"http_trades={ws['http_trades']} "
                 f"whales={ws['whales_detected']} "
                 f"| poly_polls={ps.get('polls', 0)} "
+                f"poly_chain={ps['chain_trades']} "
                 f"poly_whales={ps.get('whales_detected', 0)} "
                 f"matched={ps.get('kalshi_matches', 0)} "
                 f"| signals={self.stats['signals_found']} "

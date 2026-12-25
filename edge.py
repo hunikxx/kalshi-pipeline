@@ -26,6 +26,7 @@ class Signal:
     classification_latency_ms: int = 0
     total_latency_ms: int = 0
     limit_price: float = 0.0  # price of the side being bought, e.g. the whale's (0 = use market price)
+    traded_at: float = 0.0  # when the whale traded, to tell how far behind our order is
     is_exit: bool = False  # sell the position held in this market; limit_price is then the least to accept
     whale: dict | None = None  # Polymarket wallet being followed, kept with the position (see positions.py)
 

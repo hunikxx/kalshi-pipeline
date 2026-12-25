@@ -484,9 +484,13 @@ def get_calibration_stats() -> dict:
     }
 
 
+# What becomes of a signal that got as far as an order, besides error_http_... if Kalshi rejects it
+ORDERED = ("filled", "partial", "cancelled", "unknown", "dry_run")
+
+
 def get_latency_stats() -> dict:
     conn = _conn()
-    row = conn.execute("""
+    row = conn.execute(f"""
         SELECT
             AVG(total_latency_ms) as avg_total,
             MIN(total_latency_ms) as min_total,
@@ -495,7 +499,7 @@ def get_latency_stats() -> dict:
             AVG(classification_latency_ms) as avg_class,
             COUNT(*) as count
         FROM trades
-        WHERE total_latency_ms IS NOT NULL
+        WHERE total_latency_ms > 0 AND (status IN {ORDERED} OR status LIKE 'error_http_%')
     """).fetchone()
     conn.close()
     if not row or row["count"] == 0:

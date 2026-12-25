@@ -1,7 +1,7 @@
 """
 Kalshi Market Watcher — loads all markets + real-time trade feed.
 Uses WebSocket `trade` channel for instant whale detection (like polymaster).
-Falls back to HTTP polling of /markets/trades when WebSocket is down.
+While it's down, polls /markets/trades instead, which lists every trade too.
 """
 from __future__ import annotations
 
@@ -11,17 +11,15 @@ import time
 import logging
 from datetime import datetime, timezone, timedelta
 from dataclasses import dataclass, field, replace
-from urllib.parse import urlparse
 
 import sports
 from telegram_notifier import send_whale_alert
 
-import httpx
-
 import config
-from markets import Market, fetch_active_markets, fetch_orderbook, fetch_market_by_ticker
+from markets import Market, fetch_active_markets, fetch_market_by_ticker, fetch_trades
 from kalshi_auth import auth_headers
 from rich.console import Console
+from rich.markup import escape
 import logger
 
 _console = Console()
@@ -30,6 +28,8 @@ log = logging.getLogger(__name__)
 WHALE_THRESHOLD_USD = 5000  # minimum trade value to display (dim)
 WHALE_ALERT_USD = 5000  # threshold for whale alert + auto-trade (non-sports only)
 MERGE_SECONDS = 0.05  # wait this long for the rest of an order's fills; they arrive within about 15 ms
+SILENCE_SECONDS = 15  # reconnect if the live feed delivers nothing for this long
+MAX_TRADE_AGE_SECONDS = 60  # trades missed for longer than this have no edge left
 REPEAT_SECONDS = 300  # after a buy signal, ignore other whales in the same market for this long
 
 
@@ -42,7 +42,7 @@ class KalshiTrade:
     yes_price: float  # 0-100 cents
     no_price: float
     taker_side: str  # "yes" or "no"
-    created_time: str
+    created_time: int  # in ms; every fill of one order has the same
     market_title: str = ""
 
     @property
@@ -87,13 +87,16 @@ class MarketWatcher:
         self.tracked_markets: list[Market] = []  # alias for compatibility
         self._market_lookup: dict[str, Market] = {}  # ticker → Market
         self._refresh_interval = 300
-        self._ws_connected = False
+        self._ws_connected = False  # and delivering trades
+        self._missed_some = True  # trades since the live feed last worked still have to be fetched
+        self._heard_at = 0.0  # when the live feed last delivered a trade
+        self._traded_at = 0.0  # and when that trade was made: after a sleep, old ones can still be waiting to be read
         self._seen_trade_ids: dict[str, None] = {}  # oldest first
         self._fills: dict[tuple, list[KalshiTrade]] = {}  # (ticker, side, time) → fills of one order so far
         self._orders: set[asyncio.Task] = set()  # whale orders being processed
         self._last_signal: dict[str, float] = {}  # ticker → time of the last buy signal
         self._last_ws_error_log = 0.0
-        self._http_poll_interval = 10  # seconds between HTTP polls
+        self._http_poll_interval = 3  # seconds between HTTP polls
         self.flow_alerts: list[dict] = []
         self._whale_cluster: dict[tuple[str, str], list[float]] = {}  # (ticker, side) → [timestamps]
         self.signal_queue: asyncio.Queue | None = None
@@ -132,13 +135,15 @@ class MarketWatcher:
 
     async def _process_trade(self, trade: KalshiTrade, source: str = "ws"):
         """Collect the fills of one order: a large one fills in pieces, all with the same timestamp."""
+        if source == "ws":
+            self._traded_at = trade.created_time / 1000
         if trade.trade_id in self._seen_trade_ids:
             return
         self._seen_trade_ids[trade.trade_id] = None
 
-        # Trim seen cache
-        if len(self._seen_trade_ids) > 20_000:
-            self._seen_trade_ids = dict.fromkeys(list(self._seen_trade_ids)[-10_000:])
+        # Trim seen cache. It has to outlast the minute the backup can go back, at up to 400+ trades a second
+        if len(self._seen_trade_ids) > 200_000:
+            self._seen_trade_ids = dict.fromkeys(list(self._seen_trade_ids)[-100_000:])
 
         if source == "ws":
             self.stats["ws_trades"] += 1
@@ -294,6 +299,7 @@ class MarketWatcher:
                     "multiple": value / WHALE_ALERT_USD,
                     "count": trade.count,
                     "cluster_count": cluster_count,
+                    "traded_at": trade.created_time / 1000,
                 })
             elif is_sports:
                 _console.print(f"    [dim]→ skipped auto-trade (sports)[/dim]")
@@ -332,14 +338,11 @@ class MarketWatcher:
                 async with websockets.connect(
                     config.KALSHI_WS_HOST,
                     additional_headers=headers,
-                    ping_interval=30,
-                    ping_timeout=60,
-                    close_timeout=10,
+                    ping_interval=10,
+                    ping_timeout=10,
+                    close_timeout=2,
                     max_queue=1024,
                 ) as ws:
-                    self._ws_connected = True
-                    backoff = 2
-
                     # Subscribe to trade channel (all trades, no ticker filter)
                     sub = {
                         "id": 1,
@@ -349,24 +352,43 @@ class MarketWatcher:
                         },
                     }
                     await ws.send(json.dumps(sub))
-                    _console.print(f"  [bright_green][kalshi][/bright_green] WebSocket connected — streaming all trades")
-
-                    # Simple recv loop — native keepalive handles pings
-                    async for msg in ws:
-                        self.stats["ws_messages"] += 1
-                        try:
+                    self._heard_at = time.time()
+                    watchdog = asyncio.create_task(self._close_if_silent(ws))
+                    try:
+                        async for msg in ws:
+                            self.stats["ws_messages"] += 1
                             data = json.loads(msg)
-                            await self._handle_trade_message(data)
-                        except Exception as e:
-                            self._report_error(e)
-                            continue
+                            kind = data.get("type")
+                            if kind == "error":
+                                raise ConnectionError(f"Kalshi answered {data.get('msg')}")
+                            if kind == "subscribed":
+                                self._ws_connected = True
+                                _console.print(f"  [bright_green][kalshi][/bright_green] WebSocket connected — streaming all trades")
+                            elif kind == "trade":
+                                self._heard_at = time.time()
+                                backoff = 2
+                                try:
+                                    await self._handle_trade_message(data)
+                                except Exception as e:
+                                    self._report_error(e)
+                    finally:
+                        watchdog.cancel()
+                raise ConnectionError("no trades came in" if time.time() - self._heard_at > SILENCE_SECONDS else "closed by Kalshi")
 
             except Exception as e:
-                self._ws_connected = False
                 err_type = type(e).__name__
-                _console.print(f"  [yellow][kalshi][/yellow] WebSocket error ({err_type}): {e}, reconnecting in {backoff}s")
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, 60)
+                _console.print(f"  [yellow][kalshi][/yellow] WebSocket error ({err_type}): {escape(str(e))}, reconnecting in {backoff}s")
+            finally:
+                self._ws_connected = False
+                self._missed_some = True
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 60)
+
+    async def _close_if_silent(self, ws):
+        """Kalshi has several trades a second at any hour, so a silent connection is a dead one."""
+        while time.time() - self._heard_at <= SILENCE_SECONDS:
+            await asyncio.sleep(1)
+        await ws.close()
 
     async def _handle_trade_message(self, data: dict):
         """Process a WebSocket trade message."""
@@ -404,59 +426,38 @@ class MarketWatcher:
                 yes_price=yes_p,  # already in dollars (0-1)
                 no_price=no_p,
                 taker_side=t.get("taker_outcome_side") or t.get("taker_side", "yes"),  # taker_side is deprecated
-                created_time=t.get("ts_ms") or t.get("ts") or t.get("created_time", ""),
+                created_time=t.get("ts_ms") or self._to_ms(t["created_time"]),
             )
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, KeyError):
             return None
 
-    async def _http_trade_polling(self):
-        """Poll /markets/trades as fallback when WebSocket is down."""
-        # Wait a bit before starting to let WS connect first
-        await asyncio.sleep(15)
+    @staticmethod
+    def _to_ms(stamp: str) -> int:
+        """The REST API's "2026-12-25T05:53:50.661954Z" as the live feed gives it, cut off at the millisecond."""
+        seconds, _, fraction = stamp.rstrip("Z").partition(".")
+        return int(datetime.fromisoformat(f"{seconds}+00:00").timestamp()) * 1000 + int(fraction[:3].ljust(3, "0"))
 
+    async def _http_trade_polling(self):
+        """Poll /markets/trades while the WebSocket is down, and once more when it's back for what fell in between."""
+        covered = time.time()  # every trade up to here has been seen
         while True:
             await asyncio.sleep(self._http_poll_interval)
-            if self._ws_connected:
-                continue  # WebSocket is handling it
-
+            live, started = self._ws_connected, time.time()
+            if live and not self._missed_some:
+                covered = max(covered, self._traded_at)
+                continue
+            if live:
+                self._missed_some = False
             try:
-                endpoint = "/markets/trades"
-                path = urlparse(f"{config.KALSHI_HOST}{endpoint}").path
-                headers = auth_headers("GET", path)
-
-                resp = await asyncio.get_event_loop().run_in_executor(
-                    None,
-                    lambda: httpx.get(
-                        f"{config.KALSHI_HOST}{endpoint}",
-                        params={"limit": 100},
-                        headers=headers,
-                        timeout=15,
-                    ),
-                )
-
-                if resp.status_code == 429:
-                    _console.print(f"  [yellow][kalshi][/yellow] HTTP rate limited, waiting 10s")
-                    await asyncio.sleep(10)
-                    continue
-
-                resp.raise_for_status()
-                data = resp.json()
-
-                for t in data.get("trades", []):
-                    trade = KalshiTrade(
-                        trade_id=t.get("trade_id", ""),
-                        ticker=t.get("ticker", ""),
-                        count=int(t.get("count", 0)),
-                        yes_price=float(t.get("yes_price", 0)),
-                        no_price=float(t.get("no_price", 0)),
-                        taker_side=t.get("taker_side", ""),
-                        created_time=t.get("created_time", ""),
-                    )
-                    if trade.trade_id and trade.count > 0:
+                since = max(covered - 5, started - MAX_TRADE_AGE_SECONDS)
+                for t in await asyncio.get_running_loop().run_in_executor(None, fetch_trades, since):
+                    trade = self._parse_trade(t)
+                    if trade and trade.trade_id and trade.count > 0:
                         await self._process_trade(trade, source="http")
-
+                covered = started
             except Exception as e:
-                _console.print(f"  [red][kalshi][/red] HTTP trade poll error: {e}")
+                self._missed_some = True
+                _console.print(f"  [red][kalshi][/red] HTTP trade poll error: {escape(f'{type(e).__name__}: {e}')}")
 
     async def run(self):
         """Start the market watcher — load markets + stream trades."""
