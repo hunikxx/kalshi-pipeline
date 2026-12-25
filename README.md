@@ -12,7 +12,7 @@ Kalshi WebSocket Trade Feed (real-time)
         ↓ try at whale price, bump +1¢/+2¢/+3¢ if not filled, cancel if still unfilled
         ↓ auto-trade on Kalshi
 
-Polymarket trades from the Polygon chain (0.5s behind), with a 5s poll of its API as backup
+Polymarket trades from the Polygon chain (0.5s behind), with its API polled as backup
         ↓ detect $5K+ whale trades (everything but sports)
         ↓ track wallets — patterns: doubling down, flip, hedge, repeat
         ↓ score 0–100 → threshold 30+ to trade
@@ -49,7 +49,7 @@ V4 relied on news classification with Claude. V5 pivots to a pure whale-followin
 
 **Dual-source whale tracking:**
 - **Kalshi WebSocket**: Real-time trade feed via `trade` channel — every executed trade streamed instantly
-- **Polymarket on-chain**: $5K+ trades in every sector but sports, read from the Polygon chain about 0.5s after they happen; the public API is polled every 5s behind it
+- **Polymarket on-chain**: $5K+ trades in every sector but sports, read from the Polygon chain about 0.5s after they happen; behind it, the public API is polled every 5s, and the followed wallets' own trades every 10s
 - **On-the-fly market fetch**: Unknown tickers are fetched from Kalshi API and cached — never misses a whale
 
 **Wallet intelligence (Polymarket):**
@@ -244,7 +244,7 @@ WebSocket connects to `wss://api.elections.kalshi.com/trade-api/ws/v2` and subsc
 If the connection drops, or delivers nothing for 15 seconds, the bot reconnects. Until it's back, it reads the same trades from `/markets/trades` every 3 seconds, and once more afterwards for what fell in between. Trades it couldn't see for more than 60 seconds, for example while the computer was asleep, are skipped.
 
 ### 2. Polymarket Whale Detection
-Trades of $5K+ are read from the Polygon chain, where Polymarket settles them, through two public nodes (`chain_watch.py`). They arrive about half a second after the trade. The public API is polled every 5 seconds as well: it runs a few seconds behind, but catches anything the nodes miss. Sports are left out, going by each event's own tags. The one exception is wallets in `followed_wallets.json`: their sports trades of $1,000 or more are sent to Telegram, but never copied.
+Trades of $5K+ are read from the Polygon chain, where Polymarket settles them, through two public nodes (`chain_watch.py`). They arrive about half a second after the trade. The public API is polled every 5 seconds as well: it runs a few seconds behind, but catches any the nodes miss. It only lists trades of $5K+, so the followed wallets' own trades are also looked through every 10 seconds, for their smaller ones ($100+). Sports are left out, going by each event's own tags. The one exception is wallets in `followed_wallets.json`: their sports trades of $1,000 or more are sent to Telegram, but never copied.
 
 Each trade's wallet address is tracked — the system builds a profile of repeat whales and detects behavioral patterns (doubling down, flipping, hedging).
 
@@ -269,6 +269,7 @@ Orders try at whale price +1¢. If not filled in 10s, bumps to +2¢, then +3¢. 
 
 ### 7. Exit Strategy
 - **Followed wallets decide**: once a position copies a followed wallet, other whales can add to it but can't close it, reverse it or bet against it
+- **Never against a followed wallet**: before copying any other whale, the bot looks up who took part in its trade, and skips it if a wallet followed by address did, or if that can't be looked up
 - **Whale reversal**: the Polymarket wallet we copied flips to the opposite side → sell. A followed wallet's sale only counts once it has sold most of its position, and never opens a bet. Buying the other outcome counts as a sale too, unless it goes well past what the wallet held
 - **Whale left**: every 60s the bot checks that each copied wallet still holds at least half of the most it has held since we copied it (its shares minus those of the other outcome) → otherwise sell. Redeeming a decided market isn't selling
 - **Price floor**: when a whale reverses or leaves, the bot sells at the best bid (down to 3¢ below it), but never below half the market price, the midpoint between the best bid and ask. If the best bid is under that, it keeps the position and looks again every 30s, so a losing position can be held longer. Meanwhile it skips new copies on that side of the market, and still sells once the bid is fair, even if the whale has come back

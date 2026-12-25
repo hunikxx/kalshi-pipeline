@@ -11,6 +11,7 @@ import hashlib
 import json
 import time
 import logging
+import math
 from datetime import date, datetime, timezone, timedelta
 from dataclasses import dataclass, field, replace
 
@@ -42,7 +43,9 @@ PRICES_URL = "https://data-api.polymarket.com/v2/prices-history"
 POSITION_LAG_SECONDS = 10  # for a trade to show in the wallet's position
 FOLLOWED_MIN_USD = 100  # smaller fills by followed wallets are tests or dust
 FOLLOWED_SPORTS_ALERT_USD = 1_000  # sports are never copied, but followed wallets' trades are alerted from here
-POLL_INTERVAL = 5  # seconds between polls, for anything the chain watcher misses
+POLL_INTERVAL = 5  # seconds between polls, for whales the chain watcher misses
+FOLLOWED_POLL_INTERVAL = 10  # and between looks at the followed wallets' own trades, for the smaller ones
+FOLLOWED_LOOKBACK_SECONDS = 300
 MAX_TRADE_AGE_SECONDS = 60  # older trades (restart backlog, feed lag) have no edge left
 
 # Only for the label shown with each trade: every sector but sports is tracked
@@ -167,6 +170,7 @@ class PolymarketTracker:
         self.index = KalshiIndex()  # exact Kalshi counterparts, for followed wallets
         self._names: dict[str, str] = {}  # wallet → display name
         self._primed = False  # first successful poll only records what is already in the feed
+        self._started = time.time()
         self._wallets: dict[str, WalletProfile] = {}  # hash → profile
         self._market_cache: dict[str, str] = {}  # poly condition_id → kalshi ticker
         self.signal_queue: asyncio.Queue | None = None
@@ -260,6 +264,11 @@ class PolymarketTracker:
             return None
 
         self._seen_tx[key] = None
+        return self._as_trade(t)
+
+    def _as_trade(self, t: dict) -> WhaleTrade:
+        wallet = t.get("proxy_wallet", "")
+        trade_price = float(t.get("price", 0))
         return WhaleTrade(
             wallet=wallet,
             wallet_hash=self._hash_wallet(wallet),
@@ -271,7 +280,7 @@ class PolymarketTracker:
             size=float(t.get("size", 0)) * trade_price,  # the API's size is shares
             price=trade_price,
             timestamp=int(t.get("timestamp", time.time())),
-            tx_hash=key[0],
+            tx_hash=t.get("transaction_hash", ""),
             event_slug=t.get("event_slug", ""),
             market_slug=t.get("slug", ""),
             token_id=t.get("token_id", ""),
@@ -574,8 +583,10 @@ class PolymarketTracker:
                         )
                         wallet_mult = abs(wallet_mult)
 
-                    problem, behind = await asyncio.gather(
-                        self._quote_problem(trade, kalshi_market, side, whale_price), self._shares_behind(trade))
+                    problem, behind, against = await asyncio.gather(
+                        self._quote_problem(trade, kalshi_market, side, whale_price), self._shares_behind(trade),
+                        self._meets_followed(trade))
+                    problem = problem or against
                     if followed and not self._opens_position(trade, behind):
                         problem = "it closes a position of theirs" if behind is not None else "couldn't read their position"
                     if problem:
@@ -810,6 +821,57 @@ class PolymarketTracker:
             wallet=wallet, wallet_hash=self._hash_wallet(wallet), name=name, side=fill["side"], size=fill["usd"],
             price=fill["price"], timestamp=fill["timestamp"], tx_hash=fill["tx_hash"], **market,
         ))
+
+    async def _meets_followed(self, trade: WhaleTrade) -> str | None:
+        """Why not to copy a whale that traded straight against a followed wallet: we'd be betting against them.
+
+        The followed wallet's side may not have reached us, so this looks at the transaction itself.
+        """
+        if is_followed(trade.wallet, trade.name):
+            return None
+        wallets = await chain_watch.wallets_in(trade.tx_hash)
+        if wallets is None:
+            return "couldn't see who was on the other side of the trade"
+        return "a followed wallet was the other side of this trade" if wallets & set(followed_addresses()) else None
+
+    async def watch_followed(self):
+        """Look through the followed wallets' own trades for any the chain watcher missed.
+
+        The poll can't show those: it only lists trades of min_trade_usd and up.
+        """
+        while True:
+            wallets = followed_addresses()
+            async with httpx.AsyncClient(limits=httpx.Limits(max_connections=5)) as client:
+                results = await asyncio.gather(*(self._check_followed(client, w) for w in wallets), return_exceptions=True)
+            failed = [r for r in results if isinstance(r, Exception)]
+            if failed:
+                log.warning(f"Couldn't check {len(failed)} of {len(wallets)} followed wallets for missed trades "
+                            f"({type(failed[0]).__name__}), trying again in {FOLLOWED_POLL_INTERVAL}s")
+            await asyncio.sleep(FOLLOWED_POLL_INTERVAL)
+
+    async def _check_followed(self, client: httpx.AsyncClient, wallet: str):
+        resp = await client.get(
+            TRADES_URL,
+            params={
+                "user": wallet,
+                "taker_only": "false",  # their resting orders too
+                "limit": "1000",
+                "filter_type": "CASH",
+                "filter_amount": str(FOLLOWED_MIN_USD),
+                # A previous run may already have acted on anything from before this one
+                "start": str(math.ceil(max(self._started, time.time() - FOLLOWED_LOOKBACK_SECONDS))),
+                "_cb": str(time.time_ns()),
+            },
+            timeout=15,
+        )
+        resp.raise_for_status()
+        new = [t for t in resp.json().get("data") or [] if self._trade_key(t) not in self._seen_tx]
+        self._seen_tx.update(dict.fromkeys(map(self._trade_key, new)))
+        for t in reversed(new):  # oldest first
+            try:
+                await self._handle_trade(self._as_trade(t))
+            except Exception:
+                log.exception(f"followed wallet's trade failed: {t.get('transaction_hash')}")
 
     async def _wallet_name(self, wallet: str) -> str:
         """The name Polymarket shows for a wallet, which the chain doesn't know."""

@@ -135,14 +135,14 @@ def render_status() -> Panel:
     table.add_row("Total Signals", f"[{ACCENT}]{stats['total_trades']}[/{ACCENT}]")
     table.add_row("", "")
     from market_watcher import REPEAT_SECONDS, WHALE_ALERT_USD, WHALE_THRESHOLD_USD
-    from polymarket_tracker import FOLLOWED_SPORTS_ALERT_USD, POLL_INTERVAL
+    from polymarket_tracker import FOLLOWED_POLL_INTERVAL, FOLLOWED_SPORTS_ALERT_USD, POLL_INTERVAL
 
     table.add_row("Kalshi Whale", f"${WHALE_ALERT_USD:,.0f}+")
     table.add_row("Kalshi Display", f"${WHALE_THRESHOLD_USD:,.0f}+ dim")
     table.add_row("Poly Whale", "$5,000+")
     table.add_row("Poly Match", "same market only")
     table.add_row("Kalshi Feed", "live (backup: 3s poll)")
-    table.add_row("Poly Feed", f"on-chain + {POLL_INTERVAL}s poll")
+    table.add_row("Poly Feed", f"on-chain (backup: {POLL_INTERVAL}-{FOLLOWED_POLL_INTERVAL}s poll)")
     latency = logger.get_latency_stats()
     table.add_row("Order Delay", f"{latency['avg_total_ms'] / 1000:.1f}s after whale" if latency["count"] else "no orders yet")
     table.add_row("Sectors", f"[{POLY}]ALL (excl. sports)[/{POLY}]")

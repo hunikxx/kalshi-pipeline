@@ -115,6 +115,7 @@ class PipelineV4:
                 self._supervise("Polymarket signals", self._process_poly_signals),    # Polymarket whales → signals
                 self._supervise("Kalshi market index", self._refresh_index),          # exact Kalshi counterparts
                 self._supervise("chain watcher", self.poly_tracker.watch_chain),      # the same whales seconds sooner, and followed wallets
+                self._supervise("followed wallets", self.poly_tracker.watch_followed),  # their smaller trades, if the chain watcher misses any
                 self._supervise("SEC filings shadow test", lambda: edgar_shadow.run(self.poly_tracker.index)),  # logs only
                 self._supervise("order executor", self._execute_signals),
                 self._supervise("position exits", self._manage_positions),            # take-profit, exit retries

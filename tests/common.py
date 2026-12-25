@@ -20,3 +20,7 @@ async def _x(*a, **k): raise AssertionError("order attempted")
 executor.execute_trade_async = _x
 bad = []
 def check(n, ok, info=""): bad.append(n) if not ok else None; print(f"{'OK ' if ok else 'BAD'} {n} {info}", flush=True)
+import chain_watch  # asks public nodes who took part in a trade: in the checks, nobody we follow
+real_wallets_in = getattr(chain_watch, "wallets_in", None)
+async def _nobody(tx): return set()
+chain_watch.wallets_in = _nobody

@@ -17,7 +17,7 @@ def order(tx="0xa", wallet=A, usd=8000.0, price=.4, side="BUY", taker=True, i=1,
     return {"address": ex, "transactionHash": tx, "logIndex": hex(i), "topics": [chain_watch.ORDER_FILLED, "0x" + "0" * 64, pad(wallet), pad(ex if taker else "0x" + "cc" * 20)], "data": "0x" + "".join(f"{v:064x}" for v in (*d, 0, 0, 0)), "blockTimestamp": hex(int(at or time.time()))}
 class Node:
     """A Polygon node that applies each subscription's topics, like the real ones."""
-    def __init__(s, logs=(), missed=(), mute=(), drop=()): s.logs, s.missed, s.mute, s.drop, s.conns, s.asked = list(logs), list(missed), mute, drop, 0, []
+    def __init__(s, logs=(), missed=(), mute=(), drop=(), stuck=False, heads=1): s.logs, s.missed, s.mute, s.drop, s.conns, s.asked, s.stuck, s.heads = list(logs), list(missed), mute, drop, 0, [], set() if stuck else None, heads
     def fits(s, e, f): return e["address"] in f["address"] and all(w is None or (e["topics"][n] in w if isinstance(w, list) else e["topics"][n] == w) for n, w in enumerate(f["topics"]))
     async def __call__(s, ws):
         s.conns += 1; me = s.conns
@@ -25,12 +25,19 @@ class Node:
             r = json.loads(raw); s.asked.append((me, r["method"], r["params"]))
             if r["method"] == "eth_blockNumber": await ws.send(json.dumps({"id": r["id"], "result": hex(1000)}))
             elif r["method"] == "eth_getLogs": await ws.send(json.dumps({"id": r["id"], "result": [e for e in s.missed if s.fits(e, r["params"][0])]}))
+            elif r["params"][0] == "newHeads":
+                await ws.send(json.dumps({"id": r["id"], "result": hex(r["id"])}))
+                async def heads():
+                    for _ in range(s.heads): await ws.send(json.dumps({"method": "eth_subscription", "params": {"subscription": hex(r["id"]), "result": {"number": hex(1000), "timestamp": hex(int(time.time()))}}})); await asyncio.sleep(.1)
+                s.task = asyncio.create_task(heads()); await asyncio.sleep(.01)
             else:
                 await ws.send(json.dumps({"id": r["id"], "result": hex(r["id"])}))
                 if me in s.drop: await ws.close(1011); return
-                for e in ([] if me in s.mute else s.logs):
+                feed = json.dumps(r["params"][1], sort_keys=True)  # stuck: identical requests share a feed, and the first connection's have died
+                if s.stuck is not None and me == 1: s.stuck.add(feed)
+                for e in ([] if me in s.mute or feed in (s.stuck or ()) else s.logs):
                     if s.fits(e, r["params"][1]): await ws.send(json.dumps({"method": "eth_subscription", "params": {"subscription": hex(r["id"]), "result": e}}))
-rows = []; profile = {"name": "", "pseudonym": "Orange-Cope"}; asks = []; down = set()
+rows = []; profile = {"name": "", "pseudonym": "Orange-Cope"}; asks = []; down = set(); theirs = []
 class C:
     def __init__(s, *a, **k): pass
     async def __aenter__(s): return s
@@ -39,7 +46,11 @@ class C:
         asks.append(u.split("/")[-1]); q = httpx.Request("GET", u)
         if u.split("/")[-1] in down: raise httpx.ConnectTimeout("down")
         if "public-profile" in u: return httpx.Response(200 if profile else 404, json=profile or {"error": "none"}, request=q)
+        if u.endswith("/markets") and params["clob_token_ids"] in down: raise httpx.ConnectTimeout("down")
         if u.endswith("/markets"): return httpx.Response(200, json=[] if params["clob_token_ids"] == "99" else [{"question": "Q?", "conditionId": "0xc", "slug": "mk", "outcomes": '["Yes", "No"]', "clobTokenIds": '["60", "61"]', "events": [{"slug": "ev"}], "endDate": "2030-01-01T00:00:00Z"}], request=q)
+        if "user" in params:
+            if params["user"] in down: return httpx.Response(503, request=q)
+            return httpx.Response(200, json={"data": [r for r in theirs if r["proxy_wallet"] == params["user"] and r["timestamp"] >= int(params["start"]) and r["price"] * r["size"] >= float(params["filter_amount"]) and params["filter_type"] == "CASH" and (params["taker_only"] == "false" or r.get("taker", True))]}, request=q)
         return httpx.Response(200, json={"data": list(rows)}, request=q)
 pt.httpx = type("H", (), {**{k: getattr(httpx, k) for k in dir(httpx) if not k.startswith("__")}, "AsyncClient": C}); followed._load(); followed._addresses = {FOL}; followed._name_of = {FOL: "fan"}; followed._names = {"denizz"}
 def tracker(handle=None):
@@ -259,12 +270,126 @@ def _():
     try: kalshi_http.get("https://x.test/a"); kalshi_http.post("https://x.test/b", json={})
     finally: httpx.Client.send = keep
     return eq(used, [("GET", True), ("POST", False)])
-@t("T3 the chain watcher is started with the bot")
+@t("C1 a node whose feed for our request has died is asked differently next time")
+async def _():
+    k, got = tracker()
+    async with live(k, Node([order("0x1"), order("0x2", FOL, 300, taker=False)], stuck=True), silence=.4): await until(lambda: len(got) > 1, 4)
+    return eq(sorted(g.tx_hash for g in got), ["0x1", "0x2"])
+@t("C2 a missed trade from a node that leaves out block times gets its time from its block")
+async def _():
+    k, got = tracker(); a, b = order("0x1", FOL, 300, taker=False), order("0x2", FOL, 300, taker=False, at=time.time() - 7); told = int(b["blockTimestamp"], 16); del a["blockTimestamp"]; a["blockNumber"] = b["blockNumber"] = hex(1000 - 10)
+    async with live(k, Node(missed=[a, b], mute=(1,)), silence=.4): await until(lambda: len(got) > 1, 4)
+    at = {g.tx_hash: g.timestamp for g in got}; return eq((abs(time.time() - at["0x1"] - 10 * chain_watch.BLOCK_SECONDS) < 1.5, at["0x2"]), (True, told))
+def untimed(tx, block, **k): e = order(tx, **k); del e["blockTimestamp"]; e["blockNumber"] = hex(block); return e
+@t("C3 a live trade from a node that leaves out times gets its block's, so an old one doesn't pass for new")
+async def _():
+    k, got = tracker()
+    async with live(k, Node([untimed("0x1", 1000 - 60), untimed("0x2", 1000), untimed("0x3", 1001)])): await until(lambda: len(got) > 2)
+    ages = [time.time() - g.timestamp for g in sorted(got, key=lambda g: g.tx_hash)]; return all(abs(x - y) < 3 for x, y in zip(ages, [90, 0, -1.5])) and len(ages) == 3 or f"got {ages}"
+@t("C4 without a time or a newest block to count from, a trade is left to the other node and the poll")
+async def _():
+    k, got = tracker()
+    async with live(k, Node([untimed("0x1", 1000), order("0x2")], heads=0)): await until(lambda: got); await asyncio.sleep(.1)
+    rows[:] = [polled("0x1")]; return eq(([g.tx_hash for g in got], len(await k._fetch_trades())), (["0x2"], 1))
+@t("C5 new blocks alone don't keep a node that stopped sending trades")
+async def _():
+    k, got = tracker()
+    async with live(k, Node([order("0x1")], mute=(1,), heads=99), silence=.4): await until(lambda: got, 4)
+    return eq([g.tx_hash for g in got], ["0x1"])
+@contextlib.asynccontextmanager
+async def backup(k, *found, started=-600):
+    """The followed wallets' own lists being read, with these trades in them."""
+    keep = getattr(pt, "FOLLOWED_POLL_INTERVAL", None); pt.FOLLOWED_POLL_INTERVAL = .05; k._started = time.time() + started; theirs[:] = found; x = asyncio.create_task(k.watch_followed())
+    try: yield x
+    finally: x.cancel(); await asyncio.gather(x, return_exceptions=True); pt.FOLLOWED_POLL_INTERVAL = keep; theirs.clear(); down.clear()
+@t("W1 a followed wallet's trade that the chain missed comes from its own list: once, at any price, resting orders too")
+async def _():
+    k, got = tracker()
+    async with backup(k, polled("0x1", FOL, size=750), polled("0x2", FOL, size=400) | {"price": .98}, polled("0x3", FOL, taker=False) | {"side": "SELL"}): await until(lambda: len(got) > 2); await asyncio.sleep(.2)
+    async with live(k, Node([order("0x1", FOL, 300), order("0x9", FOL, 300)])): await until(lambda: len(got) > 3); await asyncio.sleep(.1)
+    rows[:] = [polled("0x1", FOL), polled("0x3", FOL)]; return eq((sorted((g.tx_hash, g.side, round(g.size), g.outcome) for g in got), await k._fetch_trades()), ([("0x1", "BUY", 300, "No"), ("0x2", "BUY", 392, "No"), ("0x3", "SELL", 8000, "No"), ("0x9", "BUY", 300, "No")], []))
+@t("W2 not again if the chain had it, nor from before the bot started, nor under $100, nor anyone else's")
+async def _():
+    k, got = tracker()
+    async with live(k, Node([order("0x1", FOL, 300)])): await until(lambda: got)
+    async with backup(k, polled("0x1", FOL), polled("0x2", FOL) | {"timestamp": int(time.time()) - 40}, polled("0x3", FOL) | {"size": 200}, polled("0x4", A), polled("0x5", FOL) | {"timestamp": int(time.time()) + 1}, started=-20): await until(lambda: len(got) > 1); await asyncio.sleep(.2)
+    return eq([g.tx_hash for g in got], ["0x1", "0x5"])
+@t("W3 one wallet's list failing to load doesn't hold up the others, is logged, and is tried again")
+async def _():
+    k, got = tracker(); followed._addresses = {FOL, B_}; down.add(FOL)
+    try:
+        with Logs() as l:
+            async with backup(k, polled("0x1", FOL), polled("0x2", B_)) as x: await until(lambda: got); await asyncio.sleep(.1); first = [g.tx_hash for g in got]; down.clear(); await until(lambda: len(got) > 1); alive = not x.done()
+            return eq((first, [g.tx_hash for g in got], alive, "1 of 2" in l.text, "Traceback" in l.text), (["0x2"], ["0x2", "0x1"], True, True, False))
+    finally: followed._addresses = {FOL}
+@t("W4 a followed wallet's trade whose market couldn't be looked up from the chain isn't lost")
+async def _():
+    k, got = tracker(); down.add("markets")
+    with Logs() as l:
+        async with live(k, Node([order("0x1", FOL, 300)])): await until(lambda: "Traceback" in l.text)
+    async with backup(k, polled("0x1", FOL)): await until(lambda: got); await asyncio.sleep(.1)
+    return eq([g.tx_hash for g in got], ["0x1"])
+@t("W5 a trade that can't be handled is logged and doesn't stop the next, nor the watching")
+async def _():
+    got = []
+    async def handle(tr):
+        got.append(tr.tx_hash)
+        if tr.tx_hash == "0x1": raise RuntimeError("disk full")
+    k, _ = tracker(handle)
+    with Logs() as l:
+        async with backup(k, polled("0x2", FOL), polled("0x1", FOL)) as x: await until(lambda: len(got) > 1); theirs.append(polled("0x3", FOL)); await until(lambda: len(got) > 2); alive = not x.done()
+        return eq((got, alive, "disk full" in l.text), (["0x1", "0x2", "0x3"], True, True))  # the list is newest first
+@t("W7 two trades of a followed wallet in one transaction both count")
+async def _():
+    k, got = tracker()
+    async with backup(k, polled("0x1", FOL), polled("0x1", FOL) | {"condition_id": "0xd", "token_id": "71"}): await until(lambda: len(got) > 1); await asyncio.sleep(.1)
+    return eq(sorted(g.condition_id for g in got), ["0xc", "0xd"])
+def met(*wallets):
+    """Who the chain says took part in a trade; nothing at all: it can't be reached."""
+    async def f(tx): return {w.lower() for w in wallets} if wallets else None
+    chain_watch.wallets_in = f
+@t("W8 a whale trading straight against a followed wallet isn't copied when the followed wallet's side couldn't be looked up")
+async def _():
+    k = pt.PolymarketTracker(min_trade_usd=5000); k._primed = True; undo = judged(k); k._score_alert = lambda *a: 60; down.add("61")
+    try:
+        async with live(k, Node([order("0x1", FOL, token=61, taker=False), order("0x1", A, token=60, i=2)])): await asyncio.sleep(.7)
+    finally: undo(); down.clear()
+    return eq(signals(k), [])
+@t("W9 nor when only the whale's side has been seen: the transaction itself is looked at, and if it can't be, no copy")
+async def _():
+    r = []; keep = chain_watch.wallets_in
+    for who in ((A, FOL), (A, B_), ()):
+        k = pt.PolymarketTracker(min_trade_usd=5000); k._primed = True; undo = judged(k); k._score_alert = lambda *a: 60; met(*who); rows[:] = [polled("0x1", A)]
+        try: [await k._handle_trade(x) for x in await k._fetch_trades()]
+        finally: undo(); chain_watch.wallets_in = keep
+        r.append(signals(k))
+    return eq(r, [[], [("poly_whale", "NO", False)], []])
+@t("W10 a followed wallet's own trade doesn't wait for that")
+async def _():
+    k = pt.PolymarketTracker(min_trade_usd=5000); k._primed = True; undo = judged(k); keep = chain_watch.wallets_in; met(); rows[:] = [polled("0x1", FOL)]
+    try: [await k._handle_trade(x) for x in await k._fetch_trades()]
+    finally: undo(); chain_watch.wallets_in = keep
+    return eq(signals(k), [("poly_whale", "NO", True)])
+@t("W11 everyone in a transaction: from whichever node has it, asked again if none does yet")
+async def _():
+    other = order("0x1", B_, i=3); other["address"] = "0x" + "99" * 20; full = {"logs": [order("0x1", A, i=2), order("0x1", FOL, taker=False), {"address": chain_watch.EXCHANGES[0], "topics": [], "data": "0x"}, other]}; r = []; keep = chain_watch.httpx, chain_watch.RPC_URLS; chain_watch.RPC_URLS = ["wss://a/x", "wss://b"]
+    for a, b in (([None], [full]), (["down"], [full]), ([None, full], [None, None]), (["down"] * 9, [None] * 9), (["error"] * 9, ["down"] * 9)):
+        left = {"https://a/x": list(a), "https://b": list(b)}
+        class P(C):
+            async def post(s, u, json=None, **k):
+                v = left[u].pop(0); q = httpx.Request("POST", u)
+                if v == "down": raise httpx.ConnectTimeout("down")
+                return httpx.Response(200, json={"error": {"code": -32005}} if v == "error" else {"result": v}, request=q)
+        chain_watch.httpx = type("H", (), {"AsyncClient": P})
+        try: r.append(await real_wallets_in("0x1"))
+        finally: chain_watch.httpx = keep[0]
+    chain_watch.RPC_URLS = keep[1]; return eq(r, [{A, FOL}] * 3 + [None] * 2)
+@t("T3 the chain watcher and its backup for followed wallets are started with the bot")
 async def _():
     p = pipeline.PipelineV4(); started = []
     async def r(): started.append(1); await asyncio.sleep(9)
     async def idle(*a, **k): await asyncio.sleep(9)
     async def now_(): pass
     for n in ("_process_flow_signals", "_process_poly_signals", "_refresh_index", "_execute_signals", "_manage_positions", "_watch_whales", "_status_printer"): setattr(p, n, idle)
-    p._show_holdings = now_; p.market_watcher.run = p.poly_tracker.run = idle; pipeline.edgar_shadow.run = idle; p.poly_tracker.watch_chain = r; k = asyncio.create_task(p.run()); await asyncio.sleep(.2); k.cancel(); return eq(started, [1])
+    p._show_holdings = now_; p.market_watcher.run = p.poly_tracker.run = idle; pipeline.edgar_shadow.run = idle; p.poly_tracker.watch_chain = p.poly_tracker.watch_followed = r; k = asyncio.create_task(p.run()); await asyncio.sleep(.2); k.cancel(); return eq(started, [1, 1])
 print(f"{len(bad)} failing"); sys.exit(bool(bad))
