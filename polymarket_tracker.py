@@ -41,6 +41,7 @@ ACTIVITY_URL = "https://data-api.polymarket.com/v2/activity"
 PRICES_URL = "https://data-api.polymarket.com/v2/prices-history"
 POSITION_LAG_SECONDS = 10  # for a trade to show in the wallet's position
 FOLLOWED_MIN_USD = 100  # smaller fills by followed wallets are tests or dust
+FOLLOWED_SPORTS_ALERT_USD = 1_000  # sports are never copied, but followed wallets' trades are alerted from here
 POLL_INTERVAL = 5  # seconds between polls, for anything the chain watcher misses
 MAX_TRADE_AGE_SECONDS = 60  # older trades (restart backlog, feed lag) have no edge left
 
@@ -170,8 +171,9 @@ class PolymarketTracker:
         self._market_cache: dict[str, str] = {}  # poly condition_id → kalshi ticker
         self.signal_queue: asyncio.Queue | None = None
         self.recent_alerts: list[dict] = []  # for dashboard
-        self._recent_signals: dict[tuple[str, bool], float] = {}  # (kalshi ticker, from a followed wallet) → last signal timestamp
         self._signal_cooldown = 300  # 5 min cooldown per market
+        self._recent_signals: dict[tuple[str, bool], float] = {  # (kalshi ticker, from a followed wallet) → last signal timestamp
+            (ticker, f): at for ticker, at in db_logger.recent_buys("polymarket", self._signal_cooldown).items() for f in (True, False)}
         # Exit strategy
         self.stats = {
             "polls": 0,
@@ -398,6 +400,21 @@ class PolymarketTracker:
 
         # Sports exclusion — applies to both followed and regular paths
         if await sports.polymarket_is_sports(trade.event_slug, trade.market_slug):
+            if followed and trade.size >= FOLLOWED_SPORTS_ALERT_USD and trade.age_seconds <= MAX_TRADE_AGE_SECONDS:
+                _console.print(
+                    f"  [bright_magenta][WHALE FOLLOWED][/bright_magenta] SPORTS ${trade.size:,.0f} {trade.side} {trade.outcome} "
+                    f"@{trade.price:.2f} by {trade.name[:15]} \"{trade.market_title[:40]}...\" [dim](alert only)[/dim]"
+                )
+                asyncio.create_task(send_whale_alert(
+                    source="Polymarket",
+                    title=trade.market_title,
+                    side=f"{trade.side} {trade.outcome}",
+                    value=trade.size,
+                    price=trade.price,
+                    username=trade.name,
+                    extra="⭐ FOLLOWED | sports, not copied",
+                    force=True,
+                ))
             return
 
         sector = self._detect_sector(trade.market_title) or "other"

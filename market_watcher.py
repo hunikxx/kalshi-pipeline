@@ -94,7 +94,7 @@ class MarketWatcher:
         self._seen_trade_ids: dict[str, None] = {}  # oldest first
         self._fills: dict[tuple, list[KalshiTrade]] = {}  # (ticker, side, time) → fills of one order so far
         self._orders: set[asyncio.Task] = set()  # whale orders being processed
-        self._last_signal: dict[str, float] = {}  # ticker → time of the last buy signal
+        self._last_signal = logger.recent_buys("flow", REPEAT_SECONDS)  # ticker → time of the last buy signal
         self._last_ws_error_log = 0.0
         self._http_poll_interval = 3  # seconds between HTTP polls
         self.flow_alerts: list[dict] = []

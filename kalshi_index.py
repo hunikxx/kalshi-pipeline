@@ -14,6 +14,7 @@ import re
 import time
 import unicodedata
 from datetime import date, datetime, timedelta
+from typing import Iterator
 
 import httpx
 
@@ -172,6 +173,7 @@ class KalshiIndex:
         self._rule_dates: dict[str, list[date]] = {}  # ticker -> deadlines in its settlement rule
         self._full_at = 0.0
         self._since = 0
+        self.stopped = False  # the bot is shutting down, so give up loading
 
     def __len__(self) -> int:
         return len(self._keys)
@@ -182,18 +184,21 @@ class KalshiIndex:
         # Also after midnight, because "in 2027" means something else once 2027 has started
         full = started - self._full_at > FULL_REFRESH_SECONDS or date.fromtimestamp(self._full_at) != date.today()
         extra = {} if full else {"min_updated_ts": self._since - LISTING_LAG_SECONDS}
-        events = [e for status in ("open", "unopened") for e in self._fetch({"status": status, **extra})]
         fresh = KalshiIndex() if full else self  # built aside, so lookups never see a half-loaded index
-        for e in events:
-            fresh.add_event(e)
+        for status in ("open", "unopened"):
+            for e in self._fetch({"status": status, **extra}):
+                if self.stopped:
+                    return
+                fresh.add_event(e)
         if full:
             self._by_key, self._keys, self._opens = fresh._by_key, fresh._keys, fresh._opens
             self._rule_dates, self._full_at = fresh._rule_dates, started
         self._since = started
 
     @staticmethod
-    def _fetch(extra: dict) -> list[dict]:
-        events, cursor = [], None
+    def _fetch(extra: dict) -> Iterator[dict]:
+        """One page at a time: all of them together take over 1 GB."""
+        cursor = None
         with httpx.Client(timeout=30) as client:
             while True:
                 params = {"limit": 200, "with_nested_markets": "true", **extra}
@@ -206,10 +211,10 @@ class KalshiIndex:
                     time.sleep(2 * (attempt + 1))
                 resp.raise_for_status()
                 page = resp.json()
-                events += page.get("events") or []
+                yield from page.pop("events", None) or []
                 cursor = page.get("cursor")
                 if not cursor:
-                    return events
+                    return
 
     def add_event(self, event: dict):
         if event.get("category") == "Sports":

@@ -20,6 +20,7 @@ from rich import box
 
 import config
 import logger
+import service
 from executor import MIN_EXIT_SHARE
 from positions import TAKE_PROFIT_PCT
 
@@ -28,7 +29,10 @@ EITHER_MODE = ("low_bid", "no_bids", "no_position", "skipped_exiting", "skipped_
 
 
 def _is_live_mode() -> bool:
-    """Detect mode from recent trades in the database."""
+    """The running bot's mode. If none is running, the mode of the most recent trades."""
+    bot = service.running()
+    if bot:
+        return not bot["dry_run"]
     trades = [t for t in logger.get_recent_trades(limit=50) if t["status"] not in EITHER_MODE][:5]
     if not trades:
         return not config.DRY_RUN
@@ -116,6 +120,8 @@ def render_status() -> Panel:
     live = _is_live_mode()
     mode = "[bright_green]LIVE[/bright_green]" if live else f"[{WARN}]DRY RUN[/{WARN}]"
 
+    bot = service.running()
+    table.add_row("Bot", service.describe(bot) if bot else "[red]not running[/red]")
     table.add_row("Pipeline", status_text)
     table.add_row("Mode", mode)
     table.add_row("", "")
@@ -129,7 +135,7 @@ def render_status() -> Panel:
     table.add_row("Total Signals", f"[{ACCENT}]{stats['total_trades']}[/{ACCENT}]")
     table.add_row("", "")
     from market_watcher import REPEAT_SECONDS, WHALE_ALERT_USD, WHALE_THRESHOLD_USD
-    from polymarket_tracker import POLL_INTERVAL
+    from polymarket_tracker import FOLLOWED_SPORTS_ALERT_USD, POLL_INTERVAL
 
     table.add_row("Kalshi Whale", f"${WHALE_ALERT_USD:,.0f}+")
     table.add_row("Kalshi Display", f"${WHALE_THRESHOLD_USD:,.0f}+ dim")
@@ -140,6 +146,7 @@ def render_status() -> Panel:
     latency = logger.get_latency_stats()
     table.add_row("Order Delay", f"{latency['avg_total_ms'] / 1000:.1f}s after whale" if latency["count"] else "no orders yet")
     table.add_row("Sectors", f"[{POLY}]ALL (excl. sports)[/{POLY}]")
+    table.add_row("Followed Sports", f"alerts from ${FOLLOWED_SPORTS_ALERT_USD:,}")
     table.add_row("15-min / Hourly", "alerts only")
     table.add_row("Price Filter", "$0.05–$0.85")
     table.add_row("Poly Score", "35+ to trade")

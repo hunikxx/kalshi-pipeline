@@ -5,6 +5,7 @@ Kalshi Pipeline — CLI Interface
 Usage:
     python cli.py watch                # V4: Event-driven pipeline (real-time news → classify → trade)
     python cli.py watch --live         # V4: With live trading
+    python cli.py service on           # Keep it running in the background (also: off, restart, status, log)
     python cli.py run                  # V1: Synchronous pipeline (RSS → score → trade)
     python cli.py run --live           # V1: With live trading
     python cli.py dashboard            # Launch live terminal dashboard
@@ -35,13 +36,26 @@ def cmd_watch(args):
     if args.live:
         config.DRY_RUN = False
         console.print("[red bold]LIVE TRADING ENABLED[/red bold]\n")
-    else:
+    elif config.DRY_RUN:
         console.print("[yellow]Dry-run mode (use --live to trade for real)[/yellow]\n")
+    else:
+        console.print("[red bold]LIVE TRADING ENABLED (DRY_RUN=false in .env)[/red bold]\n")
 
     if args.threshold:
         config.MATERIALITY_THRESHOLD = args.threshold
 
     run_pipeline_v4()
+
+
+def cmd_service(args):
+    """Keep the bot running in the background (Mac only)."""
+    if sys.platform != "darwin":
+        console.print("[red]This uses macOS's launchd. On Linux, run `cli.py watch` from a systemd service instead.[/red]")
+        sys.exit(1)
+    import service
+
+    {"on": service.turn_on, "off": service.turn_off, "restart": service.restart,
+     "status": service.status, "log": service.follow_log}[args.action]()
 
 
 def cmd_run(args):
@@ -52,8 +66,10 @@ def cmd_run(args):
     if args.live:
         config.DRY_RUN = False
         console.print("[red bold]LIVE TRADING ENABLED[/red bold]\n")
-    else:
+    elif config.DRY_RUN:
         console.print("[yellow]Dry-run mode (use --live to trade for real)[/yellow]\n")
+    else:
+        console.print("[red bold]LIVE TRADING ENABLED (DRY_RUN=false in .env)[/red bold]\n")
 
     if args.threshold:
         config.EDGE_THRESHOLD = args.threshold
@@ -394,6 +410,11 @@ def main():
     p_watch.add_argument("--live", action="store_true", help="Enable live trading")
     p_watch.add_argument("--threshold", type=float, default=None, help="Materiality threshold override")
     p_watch.set_defaults(func=cmd_watch)
+
+    # service
+    p_service = sub.add_parser("service", help="Keep the bot running in the background (Mac)")
+    p_service.add_argument("action", nargs="?", default="status", choices=["on", "off", "restart", "status", "log"])
+    p_service.set_defaults(func=cmd_service)
 
     # run (V1)
     p_run = sub.add_parser("run", help="V1: Synchronous pipeline (RSS-based)")

@@ -2,6 +2,7 @@
 trades.db
 trades.db-shm
 trades.db-wal
+trades.lock
 __pycache__/
 *.pyc
 .venv/

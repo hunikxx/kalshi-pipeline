@@ -145,6 +145,19 @@ def _migrate_v4_columns(conn):
     conn.commit()
 
 
+def recent_buys(source: str, seconds: int) -> dict[str, float]:
+    """Market -> when it was last bought because of this source, so a restart doesn't buy it again."""
+    conn = _conn()
+    rows = conn.execute(
+        """SELECT market_id, MAX(CAST(strftime('%s', created_at) AS REAL)) FROM trades
+           WHERE news_source = ? AND classification != 'exit' AND created_at >= datetime('now', ?)
+           GROUP BY market_id""",
+        (source, f"-{seconds} seconds"),
+    ).fetchall()
+    conn.close()
+    return {ticker: at for ticker, at in rows}
+
+
 def log_trade(
     market_id: str,
     market_question: str,

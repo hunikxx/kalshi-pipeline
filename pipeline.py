@@ -11,6 +11,8 @@ import html
 import time
 import logging
 from collections import OrderedDict
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from rich.console import Console
 from rich.markup import escape
@@ -32,6 +34,7 @@ from polymarket_tracker import PolymarketTracker
 from telegram_notifier import send_text
 import edgar_shadow
 import positions
+import service
 import sports
 
 console = Console()
@@ -516,7 +519,11 @@ class PipelineV4:
     async def _refresh_index(self):
         index = self.poly_tracker.index
         while True:
-            await asyncio.get_event_loop().run_in_executor(None, index.refresh)
+            try:
+                await asyncio.get_event_loop().run_in_executor(None, index.refresh)
+            except asyncio.CancelledError:
+                index.stopped = True  # shutting down waits for the thread, which can take a minute
+                raise
             if not self.stats.get("indexed"):
                 console.print(f"  [bright_green][kalshi][/bright_green] Indexed {len(index)} non-sports markets for exact matching")
             self.stats["indexed"] = len(index)
@@ -756,8 +763,9 @@ class PipelineV4:
             ws = self.market_watcher.stats
             ps = self.poly_tracker.stats
             ws_status = "WS" if self.market_watcher._ws_connected else "HTTP"
+            service.trim_log()
             console.print(
-                f"\n  [bright_magenta]STATUS:[/bright_magenta] "
+                f"\n  [bright_magenta]STATUS {datetime.now(ZoneInfo('America/Los_Angeles')):%b %-d %H:%M:%S} PT:[/bright_magenta] "
                 f"kalshi={len(self.market_watcher.all_markets)} "
                 f"feed={ws_status} "
                 f"ws_trades={ws['ws_trades']} "
@@ -774,11 +782,21 @@ class PipelineV4:
 
 def run_pipeline_v4():
     """Entry point for V4 event-driven pipeline."""
+    if not service.claim():
+        bot = service.running()
+        console.print(
+            f"[yellow]The bot is already running{' ' + service.describe(bot) + service.mode(bot) if bot else ''}, "
+            f"so this one didn't start.[/yellow]\n"
+            f"See what it's doing with: python cli.py service log\n"
+            f"Stop the one in the background with: python cli.py service off"
+        )
+        raise SystemExit(1)
     pipeline = PipelineV4()
     try:
         asyncio.run(pipeline.run())
     except KeyboardInterrupt:
-        console.print(f"\n[bright_green]Pipeline stopped. {pipeline.stats}[/bright_green]")
+        pass
+    console.print(f"\n[bright_green]Pipeline stopped. {pipeline.stats}[/bright_green]")
 
 
 # ============================================================

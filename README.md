@@ -139,6 +139,23 @@ python cli.py watch --live
 
 The `watch` command runs indefinitely. It connects to your configured news sources (Twitter, Telegram, RSS fallback), matches breaking headlines to niche Kalshi markets, classifies each with Claude, and executes trades when it finds edge.
 
+### Keep It Running (Mac)
+
+```bash
+python cli.py service on        # run in the background, and start again at every login
+python cli.py service           # is it running, since when, dry run or live?
+python cli.py service log       # follow what it's doing (Ctrl+C stops looking, not the bot)
+python cli.py service restart   # after changing the code or .env
+python cli.py service off       # stop it, and don't start it again
+```
+
+macOS starts the bot again within 30 seconds if it crashes. Stopping or restarting it lets an order that's being sent finish first.
+
+- **Dry run or live** is decided by `DRY_RUN` in `.env`. Restart the bot after changing it.
+- **Sleep:** the Mac stays awake while it's plugged in. Closing the lid can still put it to sleep, and so can running on battery. The bot sees nothing until the Mac wakes up.
+- **One bot at a time:** `python cli.py watch` won't start while the bot runs in the background, because two would trade everything twice.
+- **Log:** `~/Library/Logs/kalshi-pipeline.log`. It's cut back to its newest 5 MB whenever it reaches 20 MB.
+
 ### V1: Synchronous Pipeline
 
 ```bash
@@ -168,6 +185,7 @@ python cli.py backtest --limit 50 --category ai
 | Command | What it does |
 |---|---|
 | `python cli.py watch` | V2: Real-time event-driven pipeline |
+| `python cli.py service` | Keep it running in the background on a Mac: `on`, `off`, `restart`, `status`, `log` |
 | `python cli.py run` | V1: Synchronous RSS-based pipeline |
 | `python cli.py dashboard` | Live terminal dashboard |
 | `python cli.py backtest` | Backtest against resolved markets |
@@ -202,6 +220,7 @@ kalshi_auth.py         RSA-PSS request signing for Kalshi API
 logger.py           SQLite — trades, news events, calibration, latency tracking
 config.py           All settings, API keys, thresholds
 dashboard.py        Bloomberg Terminal-style live dashboard
+service.py          Keeps the bot running in the background on a Mac, one at a time
 cli.py              CLI — watch, run, backtest, calibrate, niche, verify, etc.
 ```
 
@@ -215,7 +234,7 @@ WebSocket connects to `wss://api.elections.kalshi.com/trade-api/ws/v2` and subsc
 If the connection drops, or delivers nothing for 15 seconds, the bot reconnects. Until it's back, it reads the same trades from `/markets/trades` every 3 seconds, and once more afterwards for what fell in between. Trades it couldn't see for more than 60 seconds, for example while the computer was asleep, are skipped.
 
 ### 2. Polymarket Whale Detection
-Trades of $5K+ are read from the Polygon chain, where Polymarket settles them, through two public nodes (`chain_watch.py`). They arrive about half a second after the trade. The public API is polled every 5 seconds as well: it runs a few seconds behind, but catches anything the nodes miss. Sports are left out, going by each event's own tags.
+Trades of $5K+ are read from the Polygon chain, where Polymarket settles them, through two public nodes (`chain_watch.py`). They arrive about half a second after the trade. The public API is polled every 5 seconds as well: it runs a few seconds behind, but catches anything the nodes miss. Sports are left out, going by each event's own tags. The one exception is wallets in `followed_wallets.json`: their sports trades of $1,000 or more are sent to Telegram, but never copied.
 
 Each trade's wallet address is tracked — the system builds a profile of repeat whales and detects behavioral patterns (doubling down, flipping, hedging).
 

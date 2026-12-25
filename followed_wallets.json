@@ -1,5 +1,5 @@
 {
-  "_description": "Polymarket wallets to copy. Every non-sports trade of $100+ is watched on-chain and copied when Kalshi has exactly the same bet. Give an address: wallets listed by name alone are only seen in the $5K+ feed.",
+  "_description": "Polymarket wallets to copy. Every non-sports trade of $100+ is watched on-chain and copied when Kalshi has exactly the same bet. Give an address: wallets listed by name alone are only seen in the $5K+ feed. Sports are never copied, only alerted from $1,000.",
   "wallets": [
     {"name": "denizz",                   "address": null,                                         "pnl": 954895,  "volume": 2530146},
     {"name": "The Spirit of Ukraine>UMA","address": "0x0c0e270cf879583d6a0142fc817e05b768d0434e", "pnl": 530536,  "volume": 1957354},
@@ -16,6 +16,15 @@
     {"name": "Car",                      "address": "0x7c3db723f1d4d8cb9c550095203b686cb11e5c6b", "pnl": 253592,  "volume": 2861550},
     {"name": "trevors4",                 "address": "0x848921be10e51b1547d50548a54b38a1778ec184", "pnl": 252212,  "volume": null},
     {"name": "(unknown)",                "address": "0xCB3143ee858E14d0B3FE40fFeaEa78416e646B02", "pnl": 235492,  "volume": null},
-    {"name": "192.168.0.1",              "address": "0x458af96ee6b79565c40516940a9f4f9d6f9643f1", "pnl": 11940,   "volume": 29069}
+    {"name": "192.168.0.1",              "address": "0x458af96ee6b79565c40516940a9f4f9d6f9643f1", "pnl": 11940,   "volume": 29069},
+    {"name": "davbsm",                     "address": "0x9c4fe54fac3952bbced1da8b3c5301fe6fc20b9e", "pnl": 27079,   "volume": null},
+    {"name": "sal9999",                    "address": "0x686107dd85c8019a881cd274041e57553b20bb2d", "pnl": 48154,   "volume": null},
+    {"name": "Sisyphus-",                  "address": "0xf3ce7f04dde4f8c5aed19a20e5ecd8520e5ca57a", "pnl": 702985,  "volume": null},
+    {"name": "daydayup27",                 "address": "0x2f633efb75256a2f2445110c8978684ab8936643", "pnl": 92162,   "volume": null},
+    {"name": "123111111111111",            "address": "0x3a50cb2a4a167cc8fb328105b8bf5ded3ac1241e", "pnl": 49746,   "volume": null},
+    {"name": "wangyou1288",                "address": "0x92839e2d4f467ae41dc141913585afad1d474277", "pnl": 247757,  "volume": null},
+    {"name": "kenshamrock",                "address": "0x9d8e0e3ce4c0a7a13b9b2926b7a5c4d2ea5b3ab8", "pnl": 74952,   "volume": null},
+    {"name": "0xspaghetti",                "address": "0xd8fe4034a192baa7fc53992180db5621bdb68591", "pnl": 42727,   "volume": null},
+    {"name": "0xfe6765b2",                 "address": "0xfe6765b219280f43e5d08b7b43918dd8e940db98", "pnl": 19724,   "volume": null}
   ]
 }
