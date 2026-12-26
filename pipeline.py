@@ -27,7 +27,8 @@ from scorer import score_market, filter_news_for_market
 from edge import detect_edge, detect_edge_v4, Signal
 from executor import execute_trade, execute_trade_async, held_positions, settle_unknown
 from news_stream import NewsAggregator, NewsEvent
-from market_watcher import MarketWatcher
+from followed import is_followed
+from market_watcher import MarketWatcher, MAX_TRADE_AGE_SECONDS, REPEAT_SECONDS
 from matcher import match_news_to_markets, match_news_to_markets_broad
 from classifier import classify_async
 from polymarket_tracker import PolymarketTracker
@@ -78,7 +79,9 @@ class PipelineV4:
         self._exiting: set[str] = set()  # tickers with an exit order on its way
         # (ticker, whether it's a take-profit) → (not before, wait after the next failure)
         self._exit_retry: dict[tuple[str, bool], tuple[float, float]] = {}
+        self._asking: set[asyncio.Task] = set()  # buys waiting for an answer from Polymarket
         self._reconciled_at = 0.0
+        self._by_hand: dict[str, float] = {}  # contracts in the account that the bot didn't buy, negative for NO
         self.stats = {
             "news_processed": 0,
             "markets_matched": 0,
@@ -419,6 +422,7 @@ class PipelineV4:
             try:
                 held = await asyncio.get_event_loop().run_in_executor(None, held_positions)
                 self._report_gone(positions.reconcile(held))
+                self._by_hand = positions.by_hand(held)
             except Exception as e:
                 console.print(f"  [yellow]Couldn't check Kalshi positions: {escape(str(e))}[/yellow]")
         open_ = positions.all_open()
@@ -453,7 +457,8 @@ class PipelineV4:
 
         open_ = positions.all_open()
         self._exit_retry = {k: v for k, v in self._exit_retry.items() if k[0] in {p.ticker for p in open_}}
-        if not open_:
+        reconcile = not config.DRY_RUN and time.time() - self._reconciled_at > RECONCILE_SECONDS
+        if not open_ and not reconcile:
             return
         # Wanted exits first: they don't depend on the price
         for pos in open_:
@@ -461,8 +466,10 @@ class PipelineV4:
                 self._queue_exit(pos, pos.exit_reason)
 
         try:
-            if not config.DRY_RUN and time.time() - self._reconciled_at > RECONCILE_SECONDS:
-                self._report_gone(positions.reconcile(await loop.run_in_executor(None, held_positions)))
+            if reconcile:
+                held = await loop.run_in_executor(None, held_positions)
+                self._report_gone(positions.reconcile(held))
+                self._by_hand = positions.by_hand(held)
                 self._reconciled_at = time.time()
             quotes = await loop.run_in_executor(None, fetch_quotes, [p.ticker for p in open_])
         except Exception as e:
@@ -679,6 +686,40 @@ class PipelineV4:
                 f"on \"{market.question[:40]}...\""
             )
 
+    def _why_not(self, signal: Signal) -> str | None:
+        """A last look before a buy, for what was still fine, or not known, when the whale's trade came in."""
+        ticker = signal.market.condition_id
+        if signal.traded_at and time.time() - signal.traded_at > MAX_TRADE_AGE_SECONDS:
+            return "the whale's trade is too old by now"
+        if self._by_hand.get(ticker, 0) * (1 if signal.side == "YES" else -1) < 0:
+            return "it would close contracts you bought by hand"
+        if signal.whale and signal.whale.get("followed"):
+            return None  # the tracker has made them wait for each other
+        if logger.bought_since(ticker, REPEAT_SECONDS):
+            return f"already bought in the last {REPEAT_SECONDS // 60} minutes"
+        if not self.poly_tracker.followed_known():
+            return "what the followed wallets hold isn't known yet"
+        return None
+
+    def _opponents(self, signal: Signal) -> list[dict]:
+        """Bets by followed wallets on the other side of a buy, if they may still hold them."""
+        if signal.is_exit or (signal.whale and signal.whale.get("followed")):
+            return []
+        return [w for w in positions.followed_against(signal.market.condition_id, signal.side)
+                if is_followed(w["wallet"], None) and w not in signal.sold_out]
+
+    async def _ask_opponents(self, signal: Signal, whales: list[dict]):
+        """Ask Polymarket whether they're still in, while other orders go on. If not, the buy is looked at afresh."""
+        if any(await asyncio.gather(*(self.poly_tracker.still_in(w) for w in whales))):
+            self._not_bought(signal, "a followed wallet is on the other side")
+        else:
+            signal.sold_out += whales
+            self.signal_queue.put_nowait(signal)
+
+    @staticmethod
+    def _not_bought(signal: Signal, problem: str):
+        console.print(f"    [yellow]→ not bought ({problem}): \"{escape(signal.market.question[:45])}\"[/yellow]")
+
     async def _execute_signals(self):
         """Execute trades from the signal queue."""
         while True:
@@ -689,6 +730,14 @@ class PipelineV4:
                 if pos and not pos.exit_reason:  # called off while it was queued
                     self._exiting.discard(ticker)
                     continue
+            if not signal.is_exit and (problem := self._why_not(signal)):
+                self._not_bought(signal, problem)
+                continue
+            if whales := self._opponents(signal):
+                task = asyncio.create_task(self._ask_opponents(signal, whales))
+                self._asking.add(task)
+                task.add_done_callback(self._asking.discard)
+                continue
             if signal.traded_at:
                 signal.total_latency_ms = round((time.time() - signal.traded_at) * 1000)
             try:

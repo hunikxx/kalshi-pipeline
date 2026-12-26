@@ -23,10 +23,12 @@ for m in (pipeline, market_watcher, polymarket_tracker):
     for n in ("send_text", "send_whale_alert"):
         if hasattr(m, n): setattr(m, n, telegram_notifier.send_text)
 import edgar_shadow; edgar_shadow.send_text = telegram_notifier.send_text
-p = pipeline.PipelineV4()
+p = pipeline.PipelineV4(); known_at = []
 async def main():
-    t = asyncio.create_task(p.run()); t0 = time.time(); await asyncio.sleep(55)
-    while len(p.poly_tracker.index) < 30000 and time.time() - t0 < 150: await asyncio.sleep(1)  # slower at busy hours
+    t = asyncio.create_task(p.run()); t0 = time.time()
+    while time.time() - t0 < 55 or not known_at and time.time() - t0 < 150:  # slower at busy hours
+        await asyncio.sleep(1)
+        if not known_at and p.poly_tracker.followed_known(): known_at.append((round(time.time() - t0), len(p.poly_tracker.index)))
     t.cancel()
     try: await t
     except asyncio.CancelledError: pass
@@ -38,14 +40,19 @@ check("Kalshi positions readable (read-only)", isinstance(executor.held_position
 pt_ = p.poly_tracker; W_ = "0x458af96ee6b79565c40516940a9f4f9d6f9643f1"
 r_ = httpx.get("https://data-api.polymarket.com/v2/trades", params={"limit": 50, "filter_type": "CASH", "filter_amount": 2000, "_cb": time.time_ns()}, timeout=15).json()["data"]
 bt = [t for t in r_ if t["side"] == "BUY"][:4]; res = []
+def undone(x):
+    """Shares of its buy the wallet has since sold, or offset by buying the other outcome."""
+    r = httpx.get("https://data-api.polymarket.com/v2/trades", params={"user": x.wallet, "condition": x.condition_id, "taker_only": "false", "limit": 500, "_cb": time.time_ns()}, timeout=15).json()["data"]
+    return sum(t["size"] for t in r if t["timestamp"] >= x.timestamp - 5 and (t["side"] == "SELL") == (t["outcome"] == x.outcome))
 for i, t in enumerate(bt):
     x = polymarket_tracker.WhaleTrade(t["proxy_wallet"], "h", "n", "q", t["condition_id"], t["outcome"], "BUY", t["size"] * t["price"], t["price"], t["timestamp"]); behind = asyncio.run(pt_._shares_behind(x))
     if behind is None: print('   lookup failed:', errs[-1:]); continue
     w = dict(wallet=x.wallet, condition=x.condition_id, outcome=x.outcome, peak=max(0, min(x.shares, behind)), faded=False, since=x.timestamp)
-    positions.record_buy(f"X{i}", "q", "YES", 1, .5, w); res.append((round(x.shares), round(behind), round(asyncio.run(pt_._whale_shares(w)) or -1), asyncio.run(pt_._whale_left(positions.get(f"X{i}"), w)))); positions.remove(f"X{i}")
-check("wallets that just bought $2K+ aren't seen as having left", len(res) > 1 and not any(x[3] for x in res), str(res))
+    positions.record_buy(f"X{i}", "q", "YES", 1, .5, w); res.append((round(x.shares), round(behind), round(asyncio.run(pt_._whale_shares(w)) or -1), asyncio.run(pt_._whale_left(positions.get(f"X{i}"), w)) and undone(x) < .4 * w["peak"])); positions.remove(f"X{i}")
+check("wallets that just bought $2K+ aren't seen as having left, unless they have", len(res) > 1 and not any(x[3] for x in res), str(res))
 check("no task crashed", not any("crashed" in e for e in errs), str([e for e in errs if "crashed" in e][:3]))
 check("market index loaded while everything else runs", len(p.poly_tracker.index) > 30000, f"({len(p.poly_tracker.index)})")
+c_ = positions.logger._conn(); n_ = c_.execute("select count(*) from followed_bets").fetchone()[0]; c_.close(); check("what the followed wallets hold is known soon after the start", known_at and known_at[0][1] > 30000 and n_ > 5, f"({n_} bets on Kalshi's markets, after {known_at[0][0] if known_at else '?'}s)")
 s = p.market_watcher.stats; check("Kalshi feed kept up", s["ws_trades"] > 500 and s["ws_errors"] == 0, f"(ws_trades={s['ws_trades']}, errors={s['ws_errors']})")
 check("Polymarket polled", p.poly_tracker.stats["polls"] > 3, f"(polls={p.poly_tracker.stats['polls']}, followed={p.poly_tracker.stats.get('followed_trades', 0)})")
 print("   warnings:", collections.Counter(errs).most_common(5))

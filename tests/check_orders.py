@@ -24,3 +24,13 @@ for side, lim, want in (("YES", .386, ("bid", "0.42", "119")), ("NO", .90, ("ask
 check("partial / none / rejected", [go("YES", .4, frac=f)[0]["status"] for f in (.5, 0)] == ["partial", "cancelled"] and go("YES", .4, err=400)[0]["status"] == "error_http_400")
 positions.remove('T'); positions.record_buy("T", "q", "YES", 20, .4); _, b = go("YES", 0, exit=True, pos=20); check("exit held YES", (b["side"], b["price"], b["reduce_only"]) == ("ask", "0.52", True))
 positions.remove("T"); positions.record_buy("T", "q", "NO", 15, .4); _, b = go("NO", 0, exit=True, pos=-15); check("exit held NO", (b["side"], b["price"], b["count"]) == ("bid", "0.73", "15.00"))
+import base64, kalshi_auth  # Kalshi hands out two kinds of keys, each signed its own way
+from cryptography.hazmat.primitives import hashes, serialization as ser
+from cryptography.hazmat.primitives.asymmetric import ed25519, padding, rsa
+def signed(key):
+    p = T / "key.pem"; p.write_bytes(key.private_bytes(ser.Encoding.PEM, ser.PrivateFormat.PKCS8, ser.NoEncryption())); config.KALSHI_PRIVATE_KEY_PATH = str(p); kalshi_auth._load_private_key.cache_clear()
+    h = kalshi_auth.sign_request("GET", "/trade-api/v2/x"); return base64.b64decode(h["KALSHI-ACCESS-SIGNATURE"]), f"{h['KALSHI-ACCESS-TIMESTAMP']}GET/trade-api/v2/x".encode()
+for kind, key, how in (("RSA", rsa.generate_private_key(65537, 2048), (padding.PSS(padding.MGF1(hashes.SHA256()), 32), hashes.SHA256())), ("Ed25519", ed25519.Ed25519PrivateKey.generate(), ())):
+    try: key.public_key().verify(*signed(key), *how); ok = True
+    except Exception as e: ok = f"{type(e).__name__}: {e}"
+    check(f"signs with an {kind} key", ok is True, ok)

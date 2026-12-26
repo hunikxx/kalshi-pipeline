@@ -46,6 +46,8 @@ FOLLOWED_SPORTS_ALERT_USD = 1_000  # sports are never copied, but followed walle
 POLL_INTERVAL = 5  # seconds between polls, for whales the chain watcher misses
 FOLLOWED_POLL_INTERVAL = 10  # and between looks at the followed wallets' own trades, for the smaller ones
 FOLLOWED_LOOKBACK_SECONDS = 300
+HOLDINGS_INTERVAL = 3600  # between looks at all they hold, e.g. for bets Kalshi has only listed since
+HOLDINGS_LAG_SECONDS = 30  # a trade can take a moment to show there
 MAX_TRADE_AGE_SECONDS = 60  # older trades (restart backlog, feed lag) have no edge left
 
 # Only for the label shown with each trade: every sector but sports is tracked
@@ -171,6 +173,9 @@ class PolymarketTracker:
         self._names: dict[str, str] = {}  # wallet → display name
         self._primed = False  # first successful poll only records what is already in the feed
         self._started = time.time()
+        self._followed_seen: dict[str, float] = {}  # followed wallet → until when all its bets are known
+        self._holdings_at: dict[str, float] = {}  # followed wallet → when all it holds was last looked through
+        self._followed_traded: dict[str, float] = {}  # followed wallet → when its last trade came in
         self._wallets: dict[str, WalletProfile] = {}  # hash → profile
         self._market_cache: dict[str, str] = {}  # poly condition_id → kalshi ticker
         self.signal_queue: asyncio.Queue | None = None
@@ -390,6 +395,22 @@ class PolymarketTracker:
         if not is_followed(trade.wallet, trade.name) and (not last or trade.timestamp > last.timestamp):
             self._last_bets[trade.wallet, trade.condition_id] = trade
 
+    @staticmethod
+    def _note_followed(trade: WhaleTrade, market: Market | None):
+        """Remember what a followed wallet bought, so nobody is copied against it while it holds that."""
+        if market and trade.side == "BUY" and trade.direction != "unknown":
+            positions.note_followed(market.condition_id, "YES" if trade.direction == "bullish" else "NO", {
+                "wallet": trade.wallet, "condition": trade.condition_id, "outcome": trade.outcome,
+                "since": trade.timestamp, "peak": trade.shares,
+            })
+
+    async def still_in(self, whale: dict) -> bool:
+        """Whether a followed wallet still holds what it bought. True if that can't be told."""
+        if time.time() - whale["since"] < positions.KALSHI_LAG_SECONDS:  # may not show in its positions yet
+            return True
+        shares = await self._whale_shares(whale)
+        return shares is None or shares >= 1
+
     def _request_exit(self, pos: positions.Position, reason: str):
         """Ask the pipeline to sell. The request is saved with the position, so it's retried until it fills."""
         positions.request_exit(pos.ticker, reason)
@@ -406,6 +427,8 @@ class PolymarketTracker:
 
         # Check if this is a followed wallet (auto-trade all their non-sports trades)
         followed = is_followed(trade.wallet, trade.name)
+        if followed:
+            self._followed_traded[trade.wallet.lower()] = time.time()
 
         # Sports exclusion — applies to both followed and regular paths
         if await sports.polymarket_is_sports(trade.event_slug, trade.market_slug):
@@ -456,6 +479,8 @@ class PolymarketTracker:
         # A stale trade still counts for the exit check and wallet history above,
         # but is too old to alert or trade on
         if trade.age_seconds > MAX_TRADE_AGE_SECONDS:
+            if followed:
+                self._note_followed(trade, await self._exact_match(trade))
             self._stale += 1
             return
 
@@ -467,6 +492,9 @@ class PolymarketTracker:
         else:
             wallet_stats, kalshi_market = await asyncio.gather(
                 get_wallet_stats(trade.wallet, trade.name), self._exact_match(trade))
+
+        if followed:
+            self._note_followed(trade, kalshi_market)
 
         # Detect pattern
         pattern = self._detect_pattern(trade, profile)
@@ -849,7 +877,36 @@ class PolymarketTracker:
                             f"({type(failed[0]).__name__}), trying again in {FOLLOWED_POLL_INTERVAL}s")
             await asyncio.sleep(FOLLOWED_POLL_INTERVAL)
 
+    def followed_known(self) -> bool:
+        """Whether the followed wallets' bets are known up to now, including those from while the bot wasn't running."""
+        return all(time.time() - self._followed_seen.get(w, 0) <= MAX_TRADE_AGE_SECONDS for w in followed_addresses())
+
+    async def _note_holdings(self, client: httpx.AsyncClient, wallet: str):
+        """Remember everything a followed wallet holds that Kalshi has too, for bets the bot wasn't there to see."""
+        cursor = None
+        while True:
+            resp = await client.get(POSITIONS_URL, params={
+                "user": wallet, "limit": "1000", "filter_type": "CASH", "filter_amount": "1",  # leaves out worthless ones
+                "_cb": str(time.time_ns()), **({"cursor": cursor} if cursor else {})}, timeout=15)
+            resp.raise_for_status()
+            page = resp.json()
+            for p in page["data"]:
+                price = float(p["current_price"])
+                worth = max(float(p["current_size"]) * price, float(p.get("total_cost_usdc") or 0))
+                if not 0 < price < 1 or worth < FOLLOWED_MIN_USD:  # decided, or leftovers
+                    continue
+                self._note_followed(WhaleTrade(
+                    wallet=wallet, wallet_hash=self._hash_wallet(wallet), name=p.get("name") or "",
+                    market_title=p["title"], condition_id=p["condition_id"], outcome=p["outcome"], side="BUY",
+                    size=float(p["current_size"]) * price, price=price, timestamp=p.get("last_event_at") or 0,
+                    tx_hash="",
+                ), self.index.find(p["title"], _day(p.get("end_date"))))
+            cursor = (page.get("pagination") or {}).get("next_cursor")
+            if not cursor:
+                return
+
     async def _check_followed(self, client: httpx.AsyncClient, wallet: str):
+        now = time.time()
         resp = await client.get(
             TRADES_URL,
             params={
@@ -872,6 +929,15 @@ class PolymarketTracker:
                 await self._handle_trade(self._as_trade(t))
             except Exception:
                 log.exception(f"followed wallet's trade failed: {t.get('transaction_hash')}")
+        if not len(self.index):  # nothing to match its bets to yet
+            return
+        waited = now - self._holdings_at.get(wallet, 0)
+        if (now - self._followed_seen.get(wallet, 0) > FOLLOWED_LOOKBACK_SECONDS or waited > HOLDINGS_INTERVAL
+                # After a trade, now and once it must show: looking up what it was a bet on can have failed
+                or waited > HOLDINGS_LAG_SECONDS and now - waited < self._followed_traded.get(wallet, 0) + HOLDINGS_LAG_SECONDS):
+            await self._note_holdings(client, wallet)
+            self._holdings_at[wallet] = now
+        self._followed_seen[wallet] = now
 
     async def _wallet_name(self, wallet: str) -> str:
         """The name Polymarket shows for a wallet, which the chain doesn't know."""

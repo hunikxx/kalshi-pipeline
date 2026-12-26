@@ -4,18 +4,18 @@ A whale-following prediction market bot that tracks large trades on both Polymar
 
 ```
 Kalshi WebSocket Trade Feed (real-time)
-        ↓ detect $15K+ whale trades ($25K for sports)
+        ↓ detect $5K+ whale trades (sports only for alerts)
         ↓ add up the pieces of an order that fills in several trades
         ↓ fetch unknown markets on-the-fly
         ↓ price filter ($0.05–$0.85)
         ↓ OI-weighted bet sizing + sweet spot pricing + whale clustering
-        ↓ try at whale price, bump +1¢/+2¢/+3¢ if not filled, cancel if still unfilled
+        ↓ buy at up to the whale's price +3¢, cancel what doesn't fill at once
         ↓ auto-trade on Kalshi
 
 Polymarket trades from the Polygon chain (0.5s behind), with its API polled as backup
         ↓ detect $5K+ whale trades (everything but sports)
         ↓ track wallets — patterns: doubling down, flip, hedge, repeat
-        ↓ score 0–100 → threshold 30+ to trade
+        ↓ score 0–100 → threshold 35+ to trade
         ↓ find the same market on Kalshi (same question and deadline), check its price
         ↓ auto-trade on Kalshi
 
@@ -70,9 +70,8 @@ V4 relied on news classification with Claude. V5 pivots to a pure whale-followin
 - Price filter: only trade contracts between $0.05–$0.85
 
 **Order execution:**
-- Try at whale's price +1¢, bump to +2¢ then +3¢ if not filled (10s per attempt)
-- Auto-cancel unfilled orders after all attempts
-- Sports markets require $25K+ whale (higher noise threshold)
+- One order per buy, at up to the whale's price +3¢; whatever doesn't fill at once is cancelled
+- Sports markets are never auto-traded
 
 **Exit strategy:**
 - Whale reversal: the wallet we copied flips to the opposite side, or sells most of its position → sell
@@ -114,7 +113,7 @@ ANTHROPIC_API_KEY=sk-ant-...         # Required
 TWITTER_BEARER_TOKEN=...             # Optional — real-time news stream
 TELEGRAM_BOT_TOKEN=...               # Optional — channel monitoring
 KALSHI_API_KEY_ID=...                # Optional — live trading only
-KALSHI_PRIVATE_KEY_PATH=./key.pem    # Optional — RSA private key for Kalshi
+KALSHI_PRIVATE_KEY_PATH=./key.pem    # Optional — private key for Kalshi (RSA or Ed25519)
 ```
 
 ### Verify
@@ -186,9 +185,10 @@ python cli.py backtest --limit 50 --category ai
 python tests/run.py                       # about a minute, from made-up and recorded data; no keys needed
 python tests/run.py check_service         # just one
 python tests/run.py --live                # against the real Kalshi and Polymarket feeds; needs the keys in .env
+python tests/run.py demo_orders           # real orders with fake money, on Kalshi's demo site
 ```
 
-The tests can't send orders or Telegram messages, and use their own temporary database. `check_service` needs a Mac.
+Apart from `demo_orders`, the tests can't send orders. None can send Telegram messages, and all use their own temporary database. `demo_orders` can only reach Kalshi's demo site: it needs a demo account's key saved as `kalshi-demo-key.pem`, and its ID as `KALSHI_DEMO_KEY_ID` in `.env`. `check_service` needs a Mac.
 
 ### All Commands
 
@@ -221,7 +221,7 @@ polymarket_tracker.py  Polymarket $20K+ whale tracking — wallet profiling, pat
 pipeline.py            Orchestrator — dual whale feeds → signal scoring → auto-trade (asyncio)
 markets.py             Kalshi market loading via /events API + on-the-fly ticker fetch
 executor.py            Trade execution — dry-run + live Kalshi orders (async)
-kalshi_auth.py         RSA-PSS request signing for Kalshi API
+kalshi_auth.py         Request signing for the Kalshi API (RSA or Ed25519 keys)
 ```
 
 ### Shared Infrastructure
@@ -249,7 +249,7 @@ Trades of $5K+ are read from the Polygon chain, where Polymarket settles them, t
 Each trade's wallet address is tracked — the system builds a profile of repeat whales and detects behavioral patterns (doubling down, flipping, hedging).
 
 ### 3. Kalshi Whale Detection
-Trades $15K+ trigger auto-trade signals ($25K for sports markets). Unknown market tickers are fetched on-the-fly from the Kalshi API and cached. Contracts priced below $0.05 or above $0.85 are filtered out.
+Trades of $5K+ trigger auto-trade signals. Sports markets are never auto-traded, only alerted from $30K. Unknown market tickers are fetched on-the-fly from the Kalshi API and cached. Contracts priced below $0.05 or above $0.85 are filtered out.
 
 A large order usually fills in several trades that share one timestamp. The bot waits 0.05s for all of them and treats them as one order, at the average price paid. After a buy signal, other whales in that market are still shown and alerted, but not copied for 5 minutes.
 
@@ -265,7 +265,13 @@ Polymarket copies are sized by the whale's score and win rate; followed wallets 
 - **Whale clustering**: multiple whales on the same side of a market in 10 min = 1.5–2x boost
 
 ### 6. Order Execution
-Orders try at whale price +1¢. If not filled in 10s, bumps to +2¢, then +3¢. Auto-cancels after all attempts. Dry-run by default. Safety: $25 max bet, $100 daily limit. 5-minute cooldown per market.
+Each buy is one order at up to 3¢ above the whale's price. It fills what it can at once, and the rest is cancelled. Dry-run by default. The maximum bet and the daily limit are set in `.env`.
+
+Right before a buy is sent, the bot looks once more, and skips it if:
+- the whale's trade is over 60 seconds old by then, for example because the computer slept
+- something was already bought in that market in the last 5 minutes, after a whale on either site. A followed wallet's trade only waits for other followed wallets
+- a followed wallet has bet on the other side and still holds that, or it can't be told whether it does. This doesn't depend on whether the bot copied that bet. Bets made while the bot wasn't running count too: at each start, after a gap of over 5 minutes, after each of their trades and once an hour, it looks through everything they hold ($100+). Until that's done, about a minute after a start, only followed wallets are copied
+- the account holds contracts on the other side that you bought by hand, as the buy would close them
 
 ### 7. Exit Strategy
 - **Followed wallets decide**: once a position copies a followed wallet, other whales can add to it but can't close it, reverse it or bet against it
@@ -274,7 +280,7 @@ Orders try at whale price +1¢. If not filled in 10s, bumps to +2¢, then +3¢. 
 - **Whale left**: every 60s the bot checks that each copied wallet still holds at least half of the most it has held since we copied it (its shares minus those of the other outcome) → otherwise sell. Redeeming a decided market isn't selling
 - **Price floor**: when a whale reverses or leaves, the bot sells at the best bid (down to 3¢ below it), but never below half the market price, the midpoint between the best bid and ask. If the best bid is under that, it keeps the position and looks again every 30s, so a losing position can be held longer. Meanwhile it skips new copies on that side of the market, and still sells once the bid is fair, even if the whale has come back
 - **Price target**: best bid 69% above what we paid → sell. Contracts bought above about $0.59 can't reach it and are held to settlement
-- **Tracking**: positions are recorded when an order fills and saved in `trades.db`, so they survive restarts. A sale that doesn't fill is retried. Contracts you bought by hand are never sold
+- **Tracking**: positions are recorded when an order fills and saved in `trades.db`, so they survive restarts. A sale that doesn't fill is retried. Contracts you bought by hand are never sold, or closed by a buy on the other side
 - Exits always go through, even after the daily limit is used up
 
 ---
@@ -284,11 +290,9 @@ Orders try at whale price +1¢. If not filled in 10s, bumps to +2¢, then +3¢. 
 | Setting | Default | What it does |
 |---|---|---|
 | `DRY_RUN` | `true` | Set to `false` for live trading |
-| `MAX_BET_USD` | `25` | Maximum single bet |
+| `MAX_BET_USD` | `50` | Maximum single bet |
 | `DAILY_LOSS_LIMIT_USD` | `100` | Most the bot spends on buys per day (UTC). Sales don't count and are never blocked |
-| `KALSHI_WHALE_USD` | `15000` | Kalshi trade size to auto-trade ($25K sports) |
-| `POLY_WHALE_USD` | `20000` | Polymarket trade size to track |
-| `POLY_SCORE_MIN` | `30` | Minimum Polymarket whale score to trade |
+| `WHALE_ALERT_USD` | `5000` | Kalshi trade size to auto-trade (`market_watcher.py`). Polymarket's is also $5K, set in `pipeline.py` |
 | `MERGE_SECONDS` | `0.05` | How long to wait for the rest of a Kalshi order's trades (`market_watcher.py`) |
 | `REPEAT_SECONDS` | `300` | Kalshi whales in a market aren't copied again for this long (`market_watcher.py`) |
 | `SILENCE_SECONDS` | `15` | Reconnect if Kalshi's live feed delivers nothing for this long (`market_watcher.py`) |
@@ -301,7 +305,7 @@ Orders try at whale price +1¢. If not filled in 10s, bumps to +2¢, then +3¢. 
 ## Safety
 
 - Dry-run mode ON by default
-- $25 max single bet, $100 daily limit
+- Maximum bet and daily limit (`MAX_BET_USD` and `DAILY_LOSS_LIMIT_USD` in `.env`)
 - Price filter: only trade contracts $0.05–$0.85
 - Duplicate trade prevention — 5-minute cooldown per market
 - Exit strategy — whale reversal + price target (+69%)

@@ -194,6 +194,32 @@ def reconcile(held: dict[str, float]) -> list[Position]:
     return changed
 
 
+def by_hand(held: dict[str, float]) -> dict[str, float]:
+    """The contracts in the account that the bot didn't buy. held is Kalshi's, as for reconcile()."""
+    ours = {p.ticker: p.count if p.side == "YES" else -p.count for p in all_open()}
+    return {t: n - ours.get(t, 0) for t, n in held.items()
+            if n * ours.get(t, 0) >= 0 and abs(n) - abs(ours.get(t, 0)) > 0.005}
+
+
+def note_followed(ticker: str, side: str, whale: dict) -> None:
+    """Remember that a followed wallet bet on a side of a market, whatever becomes of our copy."""
+    with _db() as conn:
+        conn.execute("INSERT OR REPLACE INTO followed_bets (ticker, wallet, side, whale) VALUES (?, ?, ?, ?)",
+                     (ticker, whale["wallet"], side, json.dumps(whale)))
+
+
+def followed_against(ticker: str, side: str) -> list[dict]:
+    """Bets by followed wallets on the other side of a market: noted, or copied in a dry run or for real."""
+    conn = logger._conn()
+    try:
+        noted = conn.execute("SELECT whale FROM followed_bets WHERE ticker = ? AND side != ?", (ticker, side)).fetchall()
+        copied = conn.execute("SELECT whales FROM positions WHERE ticker = ? AND side != ?", (ticker, side)).fetchall()
+    finally:
+        conn.close()
+    found = [json.loads(r["whale"]) for r in noted] + [w for r in copied for w in json.loads(r["whales"]) if w.get("followed")]
+    return list({w["wallet"]: w for w in reversed(found)}.values())  # as noted, if it's both
+
+
 def _positions(conn) -> list[Position]:
     rows = conn.execute("SELECT * FROM positions WHERE dry_run = ? ORDER BY filled_at", (int(config.DRY_RUN),)).fetchall()
     return [Position(ticker=r["ticker"], question=r["question"], side=r["side"], count=r["count"],

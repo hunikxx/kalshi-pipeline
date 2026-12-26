@@ -222,9 +222,10 @@ async def _():
         return sorted(got), len(signals(k))
     return eq(await scores(True), await scores(False))
 def mkt(k): return Market(condition_id=k, question=k, category="", yes_price=.4, no_price=.6, volume=0, end_date="", active=True, tokens=[], open_interest=1e6)
+def pipe(): import followed; p = pipeline.PipelineV4(); p.poly_tracker._followed_seen = dict.fromkeys(followed.followed_addresses(), time.time()); return p
 @t("T1 the time from the whale's trade to our order is saved with the trade")
 async def _():
-    p = pipeline.PipelineV4(); p.market_watcher.signal_queue = p.market_watcher.signal_queue or asyncio.Queue(); p.poly_tracker.signal_queue = p.poly_tracker.signal_queue or asyncio.Queue(); keep = pipeline.execute_trade_async
+    p = pipe(); p.market_watcher.signal_queue = p.market_watcher.signal_queue or asyncio.Queue(); p.poly_tracker.signal_queue = p.poly_tracker.signal_queue or asyncio.Queue(); keep = pipeline.execute_trade_async
     async def ex(s): return executor.execute_trade(s)
     pipeline.execute_trade_async = ex; sports._series_category["P"] = "Politics"; now = time.time()
     p.market_watcher.signal_queue.put_nowait({"type": "flow_signal", "market": mkt("P-1"), "side": "YES", "size": 9000, "price": .4, "multiple": 1, "count": 22500, "cluster_count": 1, "traded_at": now - 1.5})
@@ -239,7 +240,7 @@ def _():
     a = logger.get_latency_stats(); c = logger._conn(); c.execute("insert into trades (market_id, market_question, claude_score, market_price, edge, side, amount_usd, status, created_at, total_latency_ms) values ('P-3','q',0,0,0,'YES',1,'dry_run','2026-01-01',0)"); c.commit(); c.close(); b = logger.get_latency_stats(); return eq(b, a)
 @t("T4 a signal that never became an order isn't reported as one, or counted in the delay")
 async def _():
-    p = pipeline.PipelineV4(); p.market_watcher.signal_queue = p.market_watcher.signal_queue or asyncio.Queue(); keep = pipeline.execute_trade_async, config.DAILY_LOSS_LIMIT_USD, pipeline.console; config.DAILY_LOSS_LIMIT_USD = 0; buf = io.StringIO(); a = logger.get_latency_stats()
+    p = pipe(); p.market_watcher.signal_queue = p.market_watcher.signal_queue or asyncio.Queue(); keep = pipeline.execute_trade_async, config.DAILY_LOSS_LIMIT_USD, pipeline.console; config.DAILY_LOSS_LIMIT_USD = 0; buf = io.StringIO(); a = logger.get_latency_stats()
     async def ex(s): return executor.execute_trade(s)
     from rich.console import Console
     pipeline.execute_trade_async, pipeline.console = ex, Console(file=buf, width=200); sports._series_category["P"] = "Politics"
@@ -251,7 +252,7 @@ async def _():
     return eq((saved(), "after the whale" in buf.getvalue(), logger.get_latency_stats()), (["rejected_daily_limit"], False, a))
 @t("T4b an order Kalshi rejects does count, as it was sent")
 async def _():
-    p = pipeline.PipelineV4(); p.market_watcher.signal_queue = p.market_watcher.signal_queue or asyncio.Queue(); keep = pipeline.execute_trade_async, pipeline.console, config.DRY_RUN, executor._place; buf = io.StringIO(); a = logger.get_latency_stats()["count"]; sent = []
+    p = pipe(); p.market_watcher.signal_queue = p.market_watcher.signal_queue or asyncio.Queue(); keep = pipeline.execute_trade_async, pipeline.console, config.DRY_RUN, executor._place; buf = io.StringIO(); a = logger.get_latency_stats()["count"]; sent = []
     def reject(*x, **k): sent.append(1); q = httpx.Request("POST", "https://x.test"); raise httpx.HTTPStatusError("400", request=q, response=httpx.Response(400, json={"error": {"code": "insufficient_balance"}}, request=q))
     async def ex(s): return executor.execute_trade(s)
     from rich.console import Console

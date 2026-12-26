@@ -15,6 +15,18 @@ def _conn() -> sqlite3.Connection:
     return conn
 
 
+def bought_since(market_id: str, seconds: int) -> bool:
+    """Whether anything was bought in a market in the last so many seconds, or may have been."""
+    conn = _conn()
+    row = conn.execute(
+        """SELECT 1 FROM trades WHERE market_id = ? AND COALESCE(classification, '') != 'exit'
+           AND status IN ('filled', 'partial', 'unknown', 'dry_run') AND created_at >= datetime('now', ?)""",
+        (market_id, f"-{seconds} seconds"),
+    ).fetchone()
+    conn.close()
+    return row is not None
+
+
 def init_db():
     conn = _conn()
     conn.executescript("""
@@ -95,6 +107,14 @@ def init_db():
             filled_at REAL NOT NULL,
             exit_reason TEXT NOT NULL DEFAULT '',
             PRIMARY KEY (ticker, dry_run)
+        );
+
+        CREATE TABLE IF NOT EXISTS followed_bets (
+            ticker TEXT NOT NULL,
+            wallet TEXT NOT NULL,
+            side TEXT NOT NULL,
+            whale TEXT NOT NULL,
+            PRIMARY KEY (ticker, wallet, side)
         );
 
         CREATE TABLE IF NOT EXISTS pending_orders (

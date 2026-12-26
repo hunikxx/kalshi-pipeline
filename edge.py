@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import config
 from markets import Market
@@ -29,6 +29,7 @@ class Signal:
     traded_at: float = 0.0  # when the whale traded, to tell how far behind our order is
     is_exit: bool = False  # sell the position held in this market; limit_price is then the least to accept
     whale: dict | None = None  # Polymarket wallet being followed, kept with the position (see positions.py)
+    sold_out: list = field(default_factory=list)  # followed wallets' bets against this one that they no longer hold
 
 
 def detect_edge(

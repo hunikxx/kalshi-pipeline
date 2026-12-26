@@ -8,7 +8,7 @@ ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
 
 # --- Kalshi ---
 KALSHI_API_KEY_ID = os.getenv("KALSHI_API_KEY_ID", "")
-KALSHI_PRIVATE_KEY_PATH = os.getenv("KALSHI_PRIVATE_KEY_PATH", "")  # path to RSA PEM file
+KALSHI_PRIVATE_KEY_PATH = os.getenv("KALSHI_PRIVATE_KEY_PATH", "")  # path to the PEM file
 KALSHI_HOST = os.getenv("KALSHI_HOST", "https://api.elections.kalshi.com/trade-api/v2")
 KALSHI_WS_HOST = os.getenv("KALSHI_WS_HOST", "wss://api.elections.kalshi.com/trade-api/ws/v2")
 KALSHI_DEMO = os.getenv("KALSHI_DEMO", "false").lower() == "true"

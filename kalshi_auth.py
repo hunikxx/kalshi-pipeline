@@ -1,5 +1,5 @@
 """
-Kalshi API authentication — RSA-PSS request signing.
+Kalshi API authentication — request signing, with an RSA or an Ed25519 key.
 Generates the three required headers for every authenticated request.
 """
 from __future__ import annotations
@@ -14,7 +14,7 @@ import config
 
 @lru_cache(maxsize=1)
 def _load_private_key():
-    """Load RSA private key from PEM file (once; parsing it takes ~70ms)."""
+    """Load the private key from its PEM file (once; parsing an RSA one takes ~70ms)."""
     from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
     key_path = config.KALSHI_PRIVATE_KEY_PATH
@@ -35,6 +35,7 @@ def sign_request(method: str, path: str) -> dict[str, str]:
     Returns:
         Dict with KALSHI-ACCESS-KEY, KALSHI-ACCESS-SIGNATURE, KALSHI-ACCESS-TIMESTAMP headers.
     """
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from cryptography.hazmat.primitives.asymmetric.padding import PSS, MGF1
     from cryptography.hazmat.primitives.hashes import SHA256
 
@@ -45,11 +46,14 @@ def sign_request(method: str, path: str) -> dict[str, str]:
     timestamp_ms = str(int(time.time() * 1000))
     message = f"{timestamp_ms}{method.upper()}{path}"
 
-    signature = private_key.sign(
-        message.encode(),
-        PSS(mgf=MGF1(SHA256()), salt_length=SHA256.digest_size),
-        SHA256(),
-    )
+    if isinstance(private_key, Ed25519PrivateKey):
+        signature = private_key.sign(message.encode())
+    else:
+        signature = private_key.sign(
+            message.encode(),
+            PSS(mgf=MGF1(SHA256()), salt_length=SHA256.digest_size),
+            SHA256(),
+        )
 
     return {
         "KALSHI-ACCESS-KEY": config.KALSHI_API_KEY_ID,
